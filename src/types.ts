@@ -19,7 +19,7 @@ export interface Options {
   har?: string;
 }
 
-export type ResourceType = "document" | "script" | "module" | "style" | "manifest" | "worker" | "sourcemap" | "fetch" | "other";
+export type ResourceType = "document" | "script" | "module" | "style" | "manifest" | "worker" | "sourcemap" | "fetch" | "media" | "other";
 
 export interface Page {
   requestedUrl: URL;
@@ -129,7 +129,7 @@ export interface BundlerAdapter {
   coverage?(ctx: DiscoverContext): { unfetchedChunkIds: string[] };
 }
 
-export type OutputKind = "page" | "data" | "source" | "module" | "style" | "script" | "raw";
+export type OutputKind = "page" | "data" | "source" | "module" | "style" | "script" | "raw" | "media";
 
 export interface OutputFile {
   path: string;
@@ -150,6 +150,10 @@ export interface StylesOutput {
 export interface Quality {
   readableModuleNames: number;
   mangledIdentifiers: { app: number; library: number };
+  /** Class declarations in app files whose name is one or two characters. */
+  shortClassNames: number;
+  /** Bytes of files marked as libraries that were still written outside vendor. */
+  libraryBytesInApp: number;
   boilerplate: { defineExports: number; exportsAssignments: number; requireCalls: number; indirectCalls: number };
   identifiedPackages: string[];
   degradedChunks: number;
@@ -172,6 +176,7 @@ export interface Coverage {
   unfetchedChunkIds: string[];
   seenButNotLoaded: Array<{ url: string; file: string; line: number }>;
   failedResources: string[];
+  unrecoveredChunks: string[];
   backendRequests?: Array<{ url: string; file: string; line: number }>;
 }
 

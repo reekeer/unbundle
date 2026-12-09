@@ -20,6 +20,7 @@ const ACCEPT: Record<ResourceType, string> = {
   worker: "*/*",
   sourcemap: "*/*",
   fetch: "*/*",
+  media: "*/*",
   other: "*/*",
 };
 
@@ -32,6 +33,7 @@ const FETCH_META: Record<ResourceType, { mode: string; dest: string; priority: s
   worker: { mode: "same-origin", dest: "worker", priority: "u=1" },
   sourcemap: { mode: "cors", dest: "empty", priority: "u=4" },
   fetch: { mode: "cors", dest: "empty", priority: "u=1, i" },
+  media: { mode: "cors", dest: "empty", priority: "u=4" },
   other: { mode: "no-cors", dest: "empty", priority: "u=4" },
 };
 
@@ -333,7 +335,7 @@ export class Browser {
       entry.mimeType = response.headers.get("content-type") ?? "";
       this.cookies.store(url, response.headers.getSetCookie());
       const bytes = response.status >= 300 && response.status < 400 ? (await response.body?.cancel(), Buffer.alloc(0)) : await readCapped(response, this.options.maxBytes);
-      const binary = type === "other" && !/^(?:text\/|application\/(?:javascript|json|xml)|image\/svg\+xml)/i.test(entry.mimeType);
+      const binary = type === "media" || (type === "other" && !/^(?:text\/|application\/(?:javascript|json|xml)|image\/svg\+xml)/i.test(entry.mimeType));
       const body = binary ? "" : new TextDecoder().decode(bytes);
       entry.size = bytes.byteLength;
       entry.timeMs = Math.round(performance.now() - began);

@@ -99,19 +99,38 @@ export function buildModule(factory: t.FunctionExpression | t.ArrowFunctionExpre
   });
   if (!fnPath) throw new Error("factory function not found");
   const fn = fnPath;
+  if (!t.isBlockStatement(fn.node.body)) fn.node.body = t.blockStatement([t.expressionStatement(fn.node.body)]);
 
   deminifyPath(fn);
   fn.scope.crawl();
 
   const state: RewriteState = { fn, deps: new Set(), imports: new Map(), exports: [] };
   rewrite(state);
+  // Keep export expressions in the tree while getter exports rename local bindings.
+  const exportBody = fn.node.body;
+  if (t.isBlockStatement(exportBody)) {
+    state.exports = state.exports.filter((spec) => {
+      if (!("value" in spec)) return true;
+      const name = spec.exported;
+      if (name !== "default" && (!isValidIdentifier(name) || state.imports.has(name) || fn.scope.hasBinding(name, true) || isGlobalIn(fn.scope, name))) {
+        const local = fn.scope.generateUidIdentifier(name);
+        for (const statement of valueExport(local.name, spec.value)) {
+          exportBody.body.push(t.isExportNamedDeclaration(statement) && statement.declaration ? statement.declaration : statement);
+        }
+        exportBody.body.push(t.exportNamedDeclaration(null, [t.exportSpecifier(local, exportName(name))]));
+      } else {
+        exportBody.body.push(...valueExport(name, spec.value));
+      }
+      return false;
+    });
+  }
   fn.scope.crawl();
 
   const body = fn.node.body;
   const statements: t.Statement[] = t.isBlockStatement(body) ? body.body : [t.expressionStatement(body)];
   const directives = t.isBlockStatement(body) ? body.directives.filter((d) => d.value.value !== "use strict") : [];
 
-  const exportStatements = emitExports(fn, statements, state.exports);
+  const exportStatements = emitExports(fn, statements, state.exports, new Set(state.imports.keys()));
   const importStatements = [...state.imports].map(([local, source]) =>
     t.importDeclaration([t.importNamespaceSpecifier(t.identifier(local))], t.stringLiteral(source)),
   );
@@ -159,7 +178,7 @@ function isValidIdentifier(name: string): boolean {
   return t.isValidIdentifier(name, true);
 }
 
-function emitExports(fn: FactoryPath, statements: t.Statement[], specs: ExportSpec[]): t.Statement[] {
+function emitExports(fn: FactoryPath, statements: t.Statement[], specs: ExportSpec[], reserved: ReadonlySet<string>): t.Statement[] {
   const out: t.Statement[] = [];
   const exportCount = new Map<string, number>();
   for (const spec of specs) if ("local" in spec) exportCount.set(spec.local, (exportCount.get(spec.local) ?? 0) + 1);
@@ -174,13 +193,13 @@ function emitExports(fn: FactoryPath, statements: t.Statement[], specs: ExportSp
     const topLevel = binding && statements.includes(topStatementOf(binding.path, fn) as t.Statement);
 
     if (binding && topLevel && exportCount.get(local) === 1) {
-      if (spec.exported !== "default" && spec.exported !== local && isValidIdentifier(spec.exported) && !fn.scope.hasBinding(spec.exported, true) && !isGlobalIn(fn.scope, spec.exported)) {
+      if (spec.exported !== "default" && spec.exported !== local && isValidIdentifier(spec.exported) && !reserved.has(spec.exported) && !fn.scope.hasBinding(spec.exported, true) && !isGlobalIn(fn.scope, spec.exported)) {
         fn.scope.rename(local, spec.exported);
         local = spec.exported;
       }
       const stmt = topStatementOf(binding.path, fn) as t.Statement;
       const index = statements.indexOf(stmt);
-      if (spec.exported === local && (t.isFunctionDeclaration(stmt) || t.isClassDeclaration(stmt) || (t.isVariableDeclaration(stmt) && stmt.declarations.length === 1))) {
+      if (spec.exported === local && (t.isFunctionDeclaration(stmt) || t.isClassDeclaration(stmt) || (t.isVariableDeclaration(stmt) && stmt.declarations.length === 1 && t.isIdentifier(stmt.declarations[0]!.id, { name: local })))) {
         statements[index] = t.exportNamedDeclaration(stmt);
         continue;
       }

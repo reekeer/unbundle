@@ -282,6 +282,7 @@ export function semanticFunctionName(fn: t.Function, resolve: Resolve = () => nu
   if (has(f.calls, /\.focus$/) && !returns && f.params <= 1 && f.calls.size <= 2) return "focusElement";
   if (f.reads.has("document.documentElement.scrollTop") || f.reads.has("scrollY")) return returns ? "getScrollTop" : "handleScroll";
   if (f.calls.has("URL.createObjectURL") && f.calls.has("document.createElement") && f.strings.includes("a")) return "downloadFile";
+  if (f.calls.has("requestAnimationFrame") && !returns && f.params <= 1 && focused) return "onFrame";
   if (f.calls.has("fetch") && f.params >= 1 && f.params <= 2 && !f.constructed.has("FormData") && requestShape(fn)) return "request";
   if (f.constructed.has("FormData") && f.calls.has("fetch")) {
     const segment = f.strings.find((v) => v.startsWith("/"))?.split("/").filter((part) => /^[a-z][a-z-]*$/i.test(part) && !/^(api|v\d+)$/i.test(part)).at(-1);

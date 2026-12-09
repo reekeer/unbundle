@@ -107,6 +107,7 @@ unbun/<host>/
     icons/               the site's own SVG icons (known icon libraries are imported instead)
     layouts/, middleware/, plugins/   Nuxt
     assets/css/          app.css (site rules) + tailwind.css
+    assets/media/        fonts and images referenced by CSS, with local URLs
     _chunks/             what could not be split: bootstrap code, shared state, runtime
   i18n/locales/          vue-i18n messages turned back into strings
   vendor/                library code under real package paths (react/…, next/dist/client/…)
@@ -126,7 +127,8 @@ The output opens in VS Code as a project: relative imports resolve, library code
 `manifest.json` also reports:
 
 - `coverage`: loaders the emulator could not follow (`import(x)`, `script.src = …`, workers)
-  with file and line, modules that were imported but never loaded, failed resources;
+  with file and line, modules that were referenced but not recovered, partially unpacked
+  chunks (`unrecoveredChunks`), and failed resources;
 - `recovery`: syntax, local import and export problems, and unsupported Angular template instructions;
 - `bundler.formats`: formats actually unpacked, alongside `bundler.framework` and its
   version when detected for Angular;

@@ -229,7 +229,8 @@ export function normalizeExports(code: string): string {
   if (code.includes("require(") && hoistInlineRequires(ast)) changed = true;
   if (/\?\s*\w+\(\w+\)\s*:/.test(code) && foldInlinedFactoryCalls(ast)) changed = true;
   if (/\bexports\.\w/.test(code) && liveExports(ast)) changed = true;
-  const taken = new Set(Object.keys(programPath(ast).scope.bindings));
+  const program = programPath(ast);
+  const taken = new Set(Object.keys(program.scope.bindings));
   const body = ast.program.body;
   const loopObjects = new Set(body.map(isForInExportLoop).filter((n): n is string => n !== null));
   const exports: ExportPair[] = [];
@@ -335,7 +336,7 @@ export function normalizeExports(code: string): string {
     if (t.isVariableDeclaration(stmt) && stmt.declarations.length === 1) {
       const decl = stmt.declarations[0]!;
       const spec = unwrapInteropRequire(decl.init);
-      if (spec && t.isIdentifier(decl.id)) {
+      if (spec && t.isIdentifier(decl.id) && program.scope.getBinding(decl.id.name)?.constant) {
         changed = true;
         imports.push(t.importDeclaration([t.importNamespaceSpecifier(t.identifier(decl.id.name))], t.stringLiteral(spec)));
         continue;
@@ -425,7 +426,7 @@ function emitProgramExports(ast: t.File, pairs: ExportPair[]): void {
     const statement = binding ? topStatement(binding.path) : null;
     const index = statement ? ast.program.body.indexOf(statement) : -1;
     if (single && index >= 0 && statement) {
-      if (pair.exported === local && (t.isFunctionDeclaration(statement) || t.isClassDeclaration(statement) || (t.isVariableDeclaration(statement) && statement.declarations.length === 1))) {
+      if (pair.exported === local && (t.isFunctionDeclaration(statement) || t.isClassDeclaration(statement) || (t.isVariableDeclaration(statement) && statement.declarations.length === 1 && t.isIdentifier(statement.declarations[0]!.id, { name: local })))) {
         ast.program.body[index] = t.exportNamedDeclaration(statement);
         continue;
       }
@@ -524,12 +525,16 @@ export function importPackageFunctions(code: string, imports: Map<string, string
     const binding = program.scope.getBinding(name);
     if (!binding) continue;
     const node = binding.path.isVariableDeclarator() ? binding.path.node.init : binding.path.node;
-    if (!(t.isFunctionDeclaration(node) || t.isFunctionExpression(node) || t.isArrowFunctionExpression(node))) continue;
+    const isFunction = t.isFunctionDeclaration(node) || t.isFunctionExpression(node) || t.isArrowFunctionExpression(node);
+    const isClass = t.isClassDeclaration(node);
+    if (!isFunction && !isClass) continue;
     if (binding.path.isVariableDeclarator() && (binding.path.parentPath?.node as t.VariableDeclaration).declarations.length !== 1) continue;
     const statement = binding.path.isVariableDeclarator() ? binding.path.parentPath! : binding.path;
     const parent = statement.parentPath;
     if (parent?.isExportNamedDeclaration()) {
       parent.replaceWith(t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(name), t.identifier(name))]));
+    } else if (parent?.isExportDefaultDeclaration()) {
+      parent.replaceWith(t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(name), t.identifier("default"))]));
     } else if (parent?.isProgram()) statement.remove();
     else continue;
     bySource.set(pkg, [...(bySource.get(pkg) ?? []), name]);
@@ -1247,7 +1252,7 @@ function nameDefaultExport(ast: t.File, moduleName: string | undefined): void {
     if (!t.isExportDefaultDeclaration(stmt)) continue;
     const decl = stmt.declaration;
     if (!t.isFunctionDeclaration(decl) && !t.isClassDeclaration(decl)) return;
-    if (!decl.id) decl.id = t.identifier(moduleName);
+    if (!decl.id) decl.id = t.identifier(freeName(program, [], moduleName));
     else if ((decl.id.name.length <= 2 || decl.id.name === "Component") && !program.scope.hasBinding(moduleName)) program.scope.rename(decl.id.name, moduleName);
     return;
   }

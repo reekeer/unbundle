@@ -3,17 +3,19 @@ import { flightOf, normalizeNextSource } from "../src/adapters/next.ts";
 import { CookieJar } from "../src/browser/browser.ts";
 import { scanLoaders } from "../src/browser/coverage.ts";
 import { htmlResources, linkHeaderResources, scriptResources, styleResources } from "../src/browser/discover.ts";
-import { Layout, OutputTree, resolveInside, safeRelativePath, writeTree } from "../src/output.ts";
+import { Layout, OutputTree, repointImports, resolveInside, safeRelativePath, writeTree } from "../src/output.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { tightenText } from "../src/refine/format.ts";
-import { quoteAttributes } from "../src/refine/astro.ts";
+import { isImported, quoteAttributes } from "../src/refine/astro.ts";
 import { extractLocaleDictionaries } from "../src/refine/localize.ts";
 import { inScope, routeCandidates } from "../src/pipeline.ts";
-import { behaviorNames, classifyString, isDataOnlyScript, suggestModuleNames } from "../src/refine/analyze.ts";
+import { behaviorNames, classifyString, isDataOnlyScript, mangledRatio, suggestModuleNames } from "../src/refine/analyze.ts";
 import { finalizeModule, importPackageFunctions, normalizeExports, outlineIifes, renameExports, trivialModule } from "../src/refine/cleanup.ts";
-import { buildFunctionIndex, hasForeignExport, identifyModule, idiomPrints, loadFingerprints, matchFunctions, matchLocals, packageFeatureSet, printModule } from "../src/refine/fingerprint.ts";
+import { buildClassIndex, buildFunctionIndex, concatenatedFiles, dominantConcatenated, hasForeignExport, identifyModule, idiomPrints, loadFingerprints, matchClasses, matchFunctions, matchLocals, packageFeatureSet, printModule, type FingerprintDb } from "../src/refine/fingerprint.ts";
+import { identifyAndRename } from "../src/refine/identify.ts";
+import { semanticFunctionName } from "../src/refine/semantic.ts";
 import { deminifyCode } from "../src/refine/deminify.ts";
 import { analyzeIcons, iconName, replaceIcons } from "../src/refine/icons.ts";
 import { organizeModules } from "../src/refine/organize.ts";
@@ -29,7 +31,7 @@ import { constantNames } from "../src/refine/analyze.ts";
 import { splitHoisted } from "../src/unpack/hoisted.ts";
 import vite from "../src/adapters/vite.ts";
 import { bindingViolations, renameIdentifiers, snapshotBindings } from "../src/refine/rename.ts";
-import { parseProgram, t } from "../src/unpack/ast.ts";
+import { moduleFileName, parseProgram, t, traverse } from "../src/unpack/ast.ts";
 import { refineAll } from "../src/refine/worker.ts";
 import { unpackTurbopackChunk } from "../src/unpack/turbopack.ts";
 import { findEnsureChunkIds, readChunkUrlTemplates, unpackWebpackChunk } from "../src/unpack/webpack.ts";
@@ -65,6 +67,28 @@ describe("paths", () => {
     expect(nested.path).not.toBe("a/b.js");
   });
 
+  test("removed files do not leave stale directory collisions", () => {
+    const tree = new OutputTree();
+    tree.add({ path: "a/b.js", content: "1", kind: "script", renamable: false });
+    tree.remove("a/b.js");
+    expect(tree.add({ path: "a", content: "2", kind: "script", renamable: false }).path).toBe("a");
+  });
+
+  test("moving a module updates deferred CommonJS loads as well as ES imports", () => {
+    const tree = new OutputTree();
+    const loader = tree.add({ path: "vendor/loader.js", content: 'export function load(){return require("../src/_chunks/Page.js")}\nexport const lazy=()=>import("../src/_chunks/Page.js");', kind: "module", renamable: false });
+    repointImports(tree, "src/_chunks/Page.js", "src/pages/Page.jsx");
+    expect(loader.content).toContain('require("../src/pages/Page.jsx")');
+    expect(loader.content).toContain('import("../src/pages/Page.jsx")');
+  });
+
+  test("modules reached through require are retained during orphan pruning", () => {
+    const tree = new OutputTree();
+    tree.add({ path: "src/_chunks/shim.js", content: 'export { value } from "../../vendor/shared.js";', kind: "module", renamable: false });
+    tree.add({ path: "vendor/loader.js", content: 'export const load=()=>require("../src/_chunks/shim.js");', kind: "module", renamable: false });
+    expect(isImported(tree, "src/_chunks/shim.js")).toBe(true);
+  });
+
   test("normalizes bundler source prefixes", () => {
     expect(normalizeNextSource("webpack://_N_E/./components/Counter.jsx")).toBe("components/Counter.jsx");
     expect(normalizeNextSource("turbopack:///[project]/lib/math.js")).toBe("lib/math.js");
@@ -84,7 +108,7 @@ describe("crawl scope", () => {
 
 describe("routes from code", () => {
   test("finds navigations, skips assets, dynamic segments and risky endpoints", () => {
-    const code = `router.push("/settings");l("/about/");q="/index";r="/a/b";x="/api/users";y="/logout";z="/img/a.png";w="/blog/[slug]";v="/_app";u="//cdn.x/a";t="/t/tttt/docs"`;
+    const code = `router.push("/settings");l("/about/");q="/index";r="/a/b";x="/api/users";y="/logout";z="/img/a.png";w="/blog/[slug]";v="/_app";u="//cdn.x/a";t="/t/tttt/docs";a="/ROOT/node_modules/next/dist/compiled/process/";b="/node_modules/pkg/"`;
     const origin = new URL("https://h.test/t/tttt");
     expect(routeCandidates(code, origin, "/t/tttt").map((u) => u.pathname)).toEqual(["/t/tttt/settings", "/t/tttt/about/", "/t/tttt/docs"]);
   });
@@ -232,6 +256,70 @@ describe("refine worker pool", () => {
 });
 
 describe("turbopack", () => {
+  test("unpacks nested lists inside immediate wrappers without collecting deferred factories", () => {
+    const result = unpackTurbopackChunk(`(()=>{globalThis.TURBOPACK.push([document.currentScript,[1,t=>{t.s(["first",0,1])},[2,t=>{t.s(["second",0,2])}]],3,t=>{function deferred(){globalThis.TURBOPACK.push(["later",99,t=>{}])}t.s(["third",0,3])}])})()`, "x")!;
+    expect(result.diagnostics.level).toBe("full");
+    expect(result.modules.map((m) => m.id)).toEqual(["1", "2", "3"]);
+  });
+
+  test("value exports cannot collide with existing locals or globals", () => {
+    const result = unpackTurbopackChunk(`globalThis.TURBOPACK.push(["x",1,t=>{let Y=3;function getY(){return Y}t.s(["Y",0,()=>getY(),"Object",0,()=>Object.keys({a:1})])}])`, "x")!;
+    const ast = parseProgram(result.modules[0]!.code);
+    expect((ast as t.File & { errors: unknown[] }).errors).toHaveLength(0);
+    expect(() => traverse(ast, {})).not.toThrow();
+    expect(result.modules[0]!.code).toContain("as Y");
+    expect(result.modules[0]!.code).toContain("as Object");
+  });
+
+  test("hoisted imports reserve their names for value and getter exports", () => {
+    for (const exported of ['["f",0,()=>f.value]', '["f",()=>other]']) {
+      const result = unpackTurbopackChunk(`globalThis.TURBOPACK.push(["x",1,t=>{var f=t.i(2);let other=f.value;t.s(${exported})}])`, "x")!;
+      const ast = parseProgram(result.modules[0]!.code);
+      expect((ast as t.File & { errors: unknown[] }).errors).toHaveLength(0);
+      expect(() => traverse(ast, {})).not.toThrow();
+    }
+  });
+
+  test("exporting one destructured binding does not export its siblings", () => {
+    const result = unpackTurbopackChunk('globalThis.TURBOPACK.push(["x",1,t=>{let {schedule:s,cancel:c,steps:x}=make();t.s(["steps",0,x])}])', "x")!;
+    const names = parseProgram(result.modules[0]!.code).program.body.flatMap((stmt) => {
+      if (!t.isExportNamedDeclaration(stmt)) return [];
+      return stmt.declaration ? Object.keys(t.getBindingIdentifiers(stmt.declaration)) : stmt.specifiers.flatMap((sp) => t.isExportSpecifier(sp) && t.isIdentifier(sp.exported) ? [sp.exported.name] : []);
+    });
+    expect(names).toEqual(["steps"]);
+  });
+
+  test("an explicit export target for a single module does not create a facade", () => {
+    const result = unpackTurbopackChunk('globalThis.TURBOPACK.push(["x",1,t=>{function hello(){return 42}t.s(["hello",0,hello],1)}])', "x")!;
+    expect(result.modules.map((m) => m.id)).toEqual(["1"]);
+    expect(result.modules[0]!.code).toContain("export function hello()");
+  });
+
+  test("merged factories keep separate export tables and share state", async () => {
+    const result = unpackTurbopackChunk(`globalThis.TURBOPACK.push(["x",1,2,t=>{let count=0;t.s(["value",()=>count,"add",0,()=>++count],1);t.s(["value",0,"other","read",0,()=>count,"extra",0,7],2);t.s(["extra",0,9],1)}])`, "x")!;
+    expect(result.diagnostics.level).toBe("full");
+    const dir = await mkdtemp(join(tmpdir(), "unbundle-merged-"));
+    try {
+      for (const mod of result.modules) {
+        expect((parseProgram(mod.code) as t.File & { errors: unknown[] }).errors).toHaveLength(0);
+        await Bun.write(join(dir, moduleFileName(mod.id)), mod.code);
+      }
+      const first = await import(join(dir, moduleFileName("1")));
+      const second = await import(join(dir, moduleFileName("2")));
+      expect(first.value).toBe(0);
+      expect(second.value).toBe("other");
+      expect(first.add()).toBe(1);
+      expect(first.value).toBe(1);
+      expect(second.read()).toBe(1);
+      expect(first.extra).toBe(9);
+      expect(second.extra).toBe(7);
+      expect(Object.keys(first).sort()).toEqual(["add", "extra", "value"]);
+      expect(Object.keys(second).sort()).toEqual(["extra", "read", "value"]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("parses value, getter and setter bindings of esmExport", () => {
     const code = `(globalThis.TURBOPACK||(globalThis.TURBOPACK=[])).push(["x.js",1,t=>{"use strict";let a=1;function b(){}t.s(["a",()=>a,n=>{a=n},"b",0,b,"c",()=>b])},2,3,t=>{t.v(n=>Promise.all(["static/chunks/z.js"].map(n=>t.l(n))).then(()=>n(1)))}]);`;
     const result = unpackTurbopackChunk(code, "x")!;
@@ -240,6 +328,23 @@ describe("turbopack", () => {
     expect(mod).toContain("export { b as c }");
     expect(result.modules.find((m) => m.id === "2")!.code).toContain('export * from "./1.js"');
     expect(result.modules.find((m) => m.id === "3")!.code).toContain('export * from "./2.js"');
+  });
+});
+
+describe("export binding safety", () => {
+  test("redeclared or reassigned require bindings remain mutable", () => {
+    for (const source of ['var a=require("./1.js");var a=a;export const read=()=>a;', 'var a=require("./1.js");a=other;export const read=()=>a;']) {
+      const code = normalizeExports(source);
+      expect(code).toContain('require("./1.js")');
+      expect(() => traverse(parseProgram(code), {})).not.toThrow();
+    }
+  });
+
+  test("anonymous default exports get a name that cannot shadow a component", () => {
+    const code = finalizeModule('const Component=()=>1;export default function(){return Component()}', { specifierFor: () => null, moduleName: "Component" });
+    expect(code).toContain("function Component2()");
+    expect(code).toContain("return Component()");
+    expect(() => traverse(parseProgram(code), {})).not.toThrow();
   });
 });
 
@@ -266,6 +371,19 @@ describe("deminify", () => {
 });
 
 describe("heuristic rename", () => {
+  test("all exported destructuring bindings keep their exports through multiple renames", () => {
+    const { code, violations } = renameIdentifiers('export let {schedule:eM,cancel:eT,steps:eD}=make();export const read=()=>[eM,eT,eD];');
+    expect(violations ?? []).toEqual([]);
+    const ast = parseProgram(code);
+    expect((ast as t.File & { errors: unknown[] }).errors).toHaveLength(0);
+    expect(() => traverse(ast, {})).not.toThrow();
+    expect(code).toContain("steps");
+    const names = ast.program.body.flatMap((s) => t.isExportNamedDeclaration(s) ? s.specifiers.flatMap((sp) => t.isExportSpecifier(sp) && t.isIdentifier(sp.exported) ? [sp.exported.name] : []) : []);
+    expect(names).toContain("eM");
+    expect(names).toContain("eT");
+    expect(names).toContain("eD");
+  });
+
   test("names hook state, callbacks and errors", () => {
     const { code } = renameIdentifiers(
       `import * as n from "./r.js";export default function a(){let[e,t]=n.useState([]);try{x()}catch(r){console.log(r)}return e.map(o=>o.id)}`,
@@ -346,6 +464,7 @@ describe("browser emulation", () => {
       "https://h.test/site.webmanifest": "manifest",
       "https://h.test/t/inline-dep.js": "module",
       "https://h.test/h.js": "script",
+      "https://h.test/f.woff2": "media",
     });
   });
 
@@ -547,6 +666,41 @@ export default function Bar() { return <div><_Component className="h-4" /><K /><
   test("arrays that are not SVG icon nodes are left alone", () => {
     expect(analyzeIcons(`const x = f("a", [["div", { key: "1" }]]);`, "react")).toBeNull();
     expect(analyzeIcons(`const x = f("a", [["path", { d: "M0" }]]);`, "react")).toBeNull();
+  });
+});
+
+describe("organize: library classes stay out of api", () => {
+  test("a shader class owned by three is not named as an API client", () => {
+    const tree = new OutputTree();
+    tree.add({
+      path: "js/mod.js",
+      kind: "module",
+      renamable: false,
+      content: `export function Page() { return <main>{make()}</main>; }
+function make() { return new Zg(); }
+class Zg {
+  constructor() {
+    this.type = "GainMapDecoderMaterial";
+    this.fragmentShader = "gl_FragColor = vec4(1.0);";
+  }
+}
+`,
+    });
+    organizeModules(
+      tree,
+      [{ id: "0", namespace: "", name: "mod", group: "app", localPath: "js/mod.js", chunkUrl: "", deps: [] }],
+      new Set(),
+      new Map(),
+      new Map(),
+      new Map(),
+      false,
+      new Map(),
+      new Map(),
+      (value) => (value === "GainMapDecoderMaterial" || value.includes("gl_FragColor") ? "three" : null),
+    );
+    const paths = tree.all().map((file) => file.path);
+    expect(paths.some((path) => path.includes("/api/") || path.includes("CreateMaterial"))).toBe(false);
+    expect(tree.all().some((file) => file.content.includes("class Zg"))).toBe(true);
   });
 });
 
@@ -930,6 +1084,11 @@ describe("readable pages", () => {
 });
 
 describe("coverage: loaders the emulator cannot follow", () => {
+  test("keeps partial scan results when recovered code has duplicate declarations", () => {
+    const { urls } = scanLoaders("js/app.js", 'const url = "/before.js"; { let Y = 1; let Y = 2; }');
+    expect(urls.map((url) => url.value)).toEqual(["/before.js"]);
+  });
+
   test("flags computed loaders, ignores static ones", () => {
     const code = `
 const s = document.createElement("script"); s.src = base + "/x.js"; document.head.appendChild(s);
@@ -949,6 +1108,10 @@ __webpack_require__(id); __webpack_require__(12);`;
     );
     expect(loaders.find((l) => l.kind === "script-element")).toMatchObject({ file: "js/app.js", line: 2 });
     expect(urls.map((u) => u.value)).toEqual(["/x.js", "/static/ok.js"]);
+  });
+
+  test("quality metrics skip recovered code with duplicate declarations", () => {
+    expect(() => mangledRatio("{ let Y = 1; let Y = 2; }", "app.js")).not.toThrow();
   });
 });
 
@@ -980,6 +1143,54 @@ describe("fingerprints", () => {
     expect(matchLocals(inlined.locals, buildFunctionIndex(db)).get("u")?.name).toBe("createStoreImpl");
     expect(zustandVanilla).toBeTruthy();
   });
+
+  test("a minified class matches the library class and a small app class does not", () => {
+    const source = `export class Vector3 {
+      constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+      set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+      add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+      dot(v) { return this.x * v.x + this.y * v.y + this.z * v.z; }
+      cross(v) { const x = this.x, y = this.y, z = this.z; this.x = y * v.z - z * v.y; this.y = z * v.x - x * v.z; this.z = x * v.y - y * v.x; return this; }
+      length() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+      normalize() { return this; }
+    }`;
+    const printed = printModule(source);
+    expect(printed.classes?.find((cls) => cls.name === "Vector3")?.methods).toEqual(expect.arrayContaining(["dot", "cross", "normalize"]));
+    const db: FingerprintDb = {
+      version: 1,
+      files: [{ package: "three", version: "0.170.0", file: "src/math/Vector3.js", entry: true, specifier: "three", features: printed.features, exports: printed.exports, names: ["Vector3"], classes: printed.classes }],
+    };
+    const code = `class Zg {
+      constructor(e = 0, t = 0, n = 0) { this.x = e; this.y = t; this.z = n; }
+      set(e, t, n) { this.x = e; this.y = t; this.z = n; return this; }
+      add(e) { this.x += e.x; this.y += e.y; this.z += e.z; return this; }
+      dot(e) { return this.x * e.x + this.y * e.y + this.z * e.z; }
+      cross(e) { const x = this.x, y = this.y, z = this.z; this.x = y * e.z - z * e.y; this.y = z * e.x - x * e.z; this.z = x * e.y - y * e.x; return this; }
+      length() { return Math.sqrt(this.x * this.x + this.y * this.y + this.z * this.z); }
+      normalize() { return this; }
+    }
+    class Ab { render() { return this.value; } mount() { this.value = 1; return this; } }
+    export function view() { const e = new Zg(); const mesh = { position: e, rotation: e }; return Ab; }`;
+    const mod = { id: "m", namespace: "c", origin: "app" as const, chunkUrl: "", code, deps: [] };
+    const result = identifyAndRename([mod], (item) => item.id, db);
+    expect(mod.code).toContain('import { Vector3 } from "three"');
+    expect(mod.code).not.toContain("class Vector3");
+    expect(mod.code).toContain("class Ab");
+    expect(result.libraryFunctions.get("Vector3")).toBe("three");
+    expect(matchClasses(printModule(code).classes ?? [], buildClassIndex(db)).has("Ab")).toBe(false);
+  });
+
+  test("a concatenated barrel is not labeled as one library file", () => {
+    const feature = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `S:${prefix}-${i}-token`);
+    const file = (name: string, tokens: string[]) => ({ package: "three", version: "0.170.0", file: name, entry: false, features: tokens, exports: [] });
+    const left = feature("shader", 40);
+    const right = feature("math", 40);
+    const db: FingerprintDb = { version: 1, files: [file("ShaderMaterial.js", left), file("Vector3.js", right)] };
+    const print = printModule("export const marker = 1;");
+    print.features = [...left, ...right];
+    expect(concatenatedFiles(print, db)).toHaveLength(2);
+    expect(dominantConcatenated(print, concatenatedFiles(print, db))).toBeNull();
+  });
 });
 
 describe("graph-level naming", () => {
@@ -998,6 +1209,24 @@ describe("graph-level naming", () => {
     const fn = ast.program.body[1] as t.FunctionDeclaration;
     (fn.params[0] as t.Identifier).name = "a";
     expect(bindingViolations(ast, snapshot).length).toBeGreaterThan(0);
+  });
+
+  test("prototype methods are folded into the class", () => {
+    const out = deminifyCode("class Zg {}\nZg.prototype.dot = function (v) { return this.x * v.x; };\nfunction Q() { this.x = 0; }\nQ.prototype.add = function (v) { this.x += v.x; };");
+    expect(out).toContain("dot(v)");
+    expect(out).toContain("add(v)");
+    expect(out).not.toContain("prototype");
+  });
+
+  test("a restored constructor names the value it creates", () => {
+    const result = renameIdentifiers("let e = new Vector3(); let m = e; m.position; m.rotation;");
+    expect(result.code).toContain("let vector3 = new Vector3()");
+    expect(result.code).toContain("let mesh = vector3");
+  });
+
+  test("an animation frame loop is named from its call", () => {
+    const fn = parseProgram("function q() { requestAnimationFrame(q); }").program.body[0]!;
+    expect(semanticFunctionName(fn as t.FunctionDeclaration)).toBe("onFrame");
   });
 
   test("the heuristic renamer keeps every reference bound as before", () => {
@@ -1272,6 +1501,9 @@ export default function Home({ type }) { const View = tF[type]; return <main><Vi
       await writeTree(join(dir, "old"), [{ path: "a.js", content: "1" }]);
       expect(await Bun.file(join(dir, "old/a.js")).text()).toBe("1");
       expect(await Bun.file(join(dir, "old/manifest.json")).exists()).toBe(false);
+      await Bun.write(join(dir, "old/keep"), "keep");
+      await expect(writeTree(join(dir, "old"), [{ path: "../escape", content: "bad" }])).rejects.toThrow("refusing to write outside");
+      expect(await Bun.file(join(dir, "old/keep")).text()).toBe("keep");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

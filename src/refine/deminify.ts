@@ -1,4 +1,4 @@
-import { parseProgram, print, t, traverse, type NodePath, type Visitor } from "../unpack/ast.ts";
+import { literalKey, parseProgram, print, t, traverse, type NodePath, type Visitor } from "../unpack/ast.ts";
 
 const FLIPPABLE: Record<string, t.BinaryExpression["operator"]> = {
   "==": "==",
@@ -411,9 +411,76 @@ function unfoldPublicFields(ast: t.File): void {
   });
 }
 
+function usesArguments(node: t.Node): boolean {
+  let found = false;
+  t.traverseFast(node, (child) => {
+    if (t.isIdentifier(child, { name: "arguments" })) found = true;
+  });
+  return found;
+}
+
+function foldPrototypeMethods(ast: t.File): void {
+  traverse(ast, {
+    Program(program) {
+      const pending: Array<{ ctor: string; method: string; fn: t.FunctionExpression; static: boolean; stmt: NodePath }> = [];
+      for (const stmt of program.get("body")) {
+        if (!stmt.isExpressionStatement() || !t.isAssignmentExpression(stmt.node.expression, { operator: "=" })) continue;
+        const expr = stmt.node.expression;
+        const left = expr.left;
+        if (!t.isMemberExpression(left) || left.computed || !t.isFunctionExpression(expr.right)) continue;
+        const method = literalKey(left.property);
+        if (!method || !t.isValidIdentifier(method) || method === "prototype") continue;
+        let ctor: string | null = null;
+        let isStatic = false;
+        if (t.isMemberExpression(left.object) && !left.object.computed && t.isIdentifier(left.object.property, { name: "prototype" }) && t.isIdentifier(left.object.object)) ctor = left.object.object.name;
+        else if (t.isIdentifier(left.object)) {
+          ctor = left.object.name;
+          isStatic = true;
+        }
+        if (!ctor) continue;
+        const binding = program.scope.getBinding(ctor);
+        if (!binding || binding.scope.block !== ast.program) continue;
+        pending.push({ ctor, method, fn: expr.right, static: isStatic, stmt });
+      }
+      const byCtor = new Map<string, typeof pending>();
+      for (const item of pending) {
+        const binding = program.scope.getBinding(item.ctor);
+        const node = binding?.path.node;
+        const isClass = t.isClassDeclaration(node) || (t.isVariableDeclarator(node) && t.isClassExpression(node.init));
+        if (item.static && !isClass && !pending.some((other) => other.ctor === item.ctor && !other.static)) continue;
+        const list = byCtor.get(item.ctor) ?? [];
+        list.push(item);
+        byCtor.set(item.ctor, list);
+      }
+      for (const [ctor, items] of byCtor) {
+        const binding = program.scope.getBinding(ctor);
+        if (!binding) continue;
+        let classNode: t.Class | null = null;
+        if (binding.path.isClassDeclaration()) classNode = binding.path.node;
+        else if (binding.path.isVariableDeclarator() && t.isClassExpression(binding.path.node.init)) classNode = binding.path.node.init;
+        else if (binding.path.isFunctionDeclaration() && items.some((item) => !item.static) && binding.path.node.id && !usesArguments(binding.path.node)) {
+          const fn = binding.path.node;
+          const created = t.classDeclaration(fn.id, null, t.classBody([t.classMethod("constructor", t.identifier("constructor"), fn.params, fn.body)]));
+          binding.path.replaceWith(created);
+          classNode = created;
+        } else continue;
+        for (const item of items) {
+          const exists = classNode.body.body.some((member) => "key" in member && !("computed" in member && member.computed) && !!member.static === item.static && literalKey(member.key) === item.method);
+          if (exists) continue;
+          const body = t.isBlockStatement(item.fn.body) ? item.fn.body : t.blockStatement([t.returnStatement(item.fn.body)]);
+          classNode.body.body.push(t.classMethod("method", t.identifier(item.method), item.fn.params, body, false, item.static));
+          item.stmt.remove();
+        }
+      }
+      program.stop();
+    },
+  });
+}
+
 export function deminifyAst(ast: t.File): void {
   traverse(ast, deminifyVisitor);
   unfoldPublicFields(ast);
+  foldPrototypeMethods(ast);
 }
 
 export function deminifyCode(code: string): string {

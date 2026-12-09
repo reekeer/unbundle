@@ -5,8 +5,9 @@ import { runtimeDependencies } from "./runtime.ts";
 
 const transpiler = new Bun.Transpiler({ loader: "js" });
 const CSS_IMPORT = /@import\s+(?:url\(\s*)?["']?([^"')\s;]+)["']?\s*\)?/g;
-const CSS_URL = /\burl\(\s*(?:"([^"]+)"|'([^']+)'|([^\s)"']+))\s*\)/g;
-const MEDIA = /\.(?:avif|gif|ico|jpe?g|png|svg|webp|woff2?|ttf|otf|eot|mp3|mp4|ogg|webm)$/i;
+const CSS_URL = /url\(\s*(?:"([^"\n]*)"|'([^'\n]*)'|([^\s)]+))\s*\)/gi;
+const MEDIA = /\.(?:avif|gif|ico|jpe?g|png|svg|webp|woff2?|ttf|otf|eot|mp3|mp4|ogg|webm|wav|glb|gltf|bin)(?:[?#]|$)/i;
+const MEDIA_EXT = MEDIA;
 const META_REFRESH = /^\s*\d+\s*;\s*url\s*=\s*['"]?([^'"]+)/i;
 
 export function resolveHttpUrl(href: string, base: URL | string): URL | null {
@@ -20,6 +21,7 @@ export function guessType(url: string): ResourceType {
   const path = URL.parse(url)?.pathname ?? url;
   if (/\.m?js$/i.test(path)) return "script";
   if (/\.css$/i.test(path)) return "style";
+  if (MEDIA_EXT.test(path)) return "media";
   if (/\.map$/i.test(path)) return "sourcemap";
   if (/\.(webmanifest|json)$/i.test(path)) return "manifest";
   return "other";
@@ -128,15 +130,19 @@ export function htmlResources(page: Page): AssetRef[] {
       if (as === "script") add(href, "script", rel.includes("preload") ? "preload" : "prefetch", rel.includes("prefetch"));
       else if (as === "style") add(href, "style", "preload");
       else if (as === "fetch" && /\.wasm(?:[?#]|$)/i.test(href ?? "")) add(href, "other", "preload", true);
+      else if (["font", "image", "audio", "video"].includes(as)) add(href, "media", "preload");
       else if (as === "fetch" && /\.m?js(\?|$)/.test(href ?? "")) add(href, "fetch", "preload", true);
       else if (as === "font" || as === "image") add(href, "other", "preload", true);
     }
   }
-  for (const node of root.querySelectorAll("img[src], video[poster], input[type=image][src]")) add(node.getAttribute("src") ?? node.getAttribute("poster"), "other", "media", true);
+  for (const node of root.querySelectorAll("img[src], source[src], video[src], audio[src], video[poster], input[type=image][src]")) {
+    add(node.getAttribute("src"), "media", "parser");
+    add(node.getAttribute("poster"), "media", "parser");
+  }
   for (const node of root.querySelectorAll("img[srcset], source[srcset]")) {
     const srcset = node.getAttribute("srcset") ?? "";
     if (/\bdata:/i.test(srcset)) continue;
-    for (const part of srcset.split(",")) add(part.trim().split(/\s+/)[0], "other", "media", true);
+    for (const part of srcset.split(",")) add(part.trim().split(/\s+/)[0], "media", "parser");
   }
   for (const node of root.querySelectorAll("style")) refs.push(...styleResources(node.text, page.baseUrl.href));
   for (const inline of inlineScripts(page)) {
@@ -161,6 +167,7 @@ export function linkHeaderResources(headers: Headers, base: URL): AssetRef[] {
     if (rel.includes("modulepreload")) refs.push({ url: url.href, type: "module", initiator: "link-header" });
     else if (rel.includes("preload") && as === "script") refs.push({ url: url.href, type: "script", initiator: "link-header" });
     else if (rel.includes("preload") && as === "style") refs.push({ url: url.href, type: "style", initiator: "link-header" });
+    else if (rel.includes("preload") && ["font", "image", "audio", "video"].includes(as)) refs.push({ url: url.href, type: "media", initiator: "link-header" });
     else if (rel.includes("stylesheet")) refs.push({ url: url.href, type: "style", initiator: "link-header" });
   }
   return refs;
@@ -205,9 +212,22 @@ export function styleResources(css: string, styleUrl: string): AssetRef[] {
     const url = resolveHttpUrl(match[1]!, styleUrl);
     if (url) refs.push({ url: url.href, type: "style", initiator: `css-import:${styleUrl}` });
   }
-  for (const match of css.matchAll(CSS_URL)) {
-    const url = resolveHttpUrl((match[1] ?? match[2] ?? match[3])!, styleUrl);
-    if (url && MEDIA.test(url.pathname)) refs.push({ url: url.href, type: "other", initiator: `css-url:${styleUrl}`, optional: true });
+  for (const match of css.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(CSS_URL)) {
+    const value = match[1] ?? match[2] ?? match[3];
+    if (!value || value.startsWith("#") || /^data:/i.test(value)) continue;
+    const url = resolveHttpUrl(value, styleUrl);
+    if (url && MEDIA.test(url.pathname)) refs.push({ url: url.href, type: "media", initiator: `css-url:${styleUrl}`, optional: true });
   }
   return refs;
+}
+
+export function rewriteStyleUrls(css: string, base: string, local: (url: URL) => string | null): string {
+  return css.replace(CSS_URL, (whole, quoted: string | undefined, single: string | undefined, bare: string | undefined) => {
+    const value = quoted ?? single ?? bare ?? "";
+    if (value.startsWith("#") || /^data:/i.test(value)) return whole;
+    const url = resolveHttpUrl(value, base);
+    if (!url) return whole;
+    const hash = URL.parse(value, base)?.hash ?? "";
+    return `url(${JSON.stringify((local(url) ?? url.href) + hash)})`;
+  });
 }

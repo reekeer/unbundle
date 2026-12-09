@@ -2,7 +2,7 @@ import { join, posix } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { genericAdapter, loadAdapters } from "./adapters/index.ts";
 import { Browser } from "./browser/browser.ts";
-import { htmlResources, importMap, inlineScripts, openPage, pageLinks, resolveHttpUrl, scriptResources, styleResources } from "./browser/discover.ts";
+import { htmlResources, importMap, inlineScripts, openPage, pageLinks, resolveHttpUrl, scriptResources, styleResources, rewriteStyleUrls } from "./browser/discover.ts";
 import { scanLoaders } from "./browser/coverage.ts";
 import { readHar, toHar, type RecordedResponse } from "./browser/har.ts";
 import { loadExtractors, renderStandalone } from "./standalone/index.ts";
@@ -407,6 +407,10 @@ async function crawl(ctx: Run, start: Page, scope: string): Promise<Page[]> {
         ctx.report.error({ stage: "crawl", url, message: errorMessage(result.reason) });
         ctx.log.warn(`${url}: ${errorMessage(result.reason)}`);
       } else if (/html/i.test(result.value.headers.get("content-type") ?? "") || /<html/i.test(result.value.html.slice(0, 1024))) {
+        if (!inScope(result.value.url, start.url, scope)) {
+          ctx.log.debug(`skipped redirect outside crawl scope: ${url} -> ${result.value.url.href}`);
+          return;
+        }
         seen.add(key(result.value.url));
         pages.push(result.value);
         frontier.push(result.value);
@@ -425,7 +429,7 @@ export function routeCandidates(code: string, origin: URL, scope: string): URL[]
   const found = new Map<string, URL>();
   for (const match of code.matchAll(ROUTE_STRING)) {
     const path = match[1]!;
-    if (path.startsWith("//") || path.length > 120 || UNSAFE_ROUTE.test(path)) continue;
+    if (path.startsWith("//") || path.length > 120 || UNSAFE_ROUTE.test(path) || /^\/ROOT(?:\/|$)|(?:^|\/)node_modules(?:\/|$)/.test(path)) continue;
     const segments = path.split("/").filter(Boolean);
     if (segments.some((seg) => /^[_[:(]/.test(seg) || seg.includes("..")) || NON_PAGE_EXT.test(path) || /\.\w{1,5}$/.test(path.replace(/\.html?$/, ""))) continue;
     if (segments.length && segments.every((seg) => seg.length < 2)) continue;
@@ -457,7 +461,7 @@ async function crawlRoutesFromCode(ctx: Run, start: Page, scope: string, pages: 
       return;
     }
     const page = result.value;
-    if (!/html/i.test(page.headers.get("content-type") ?? "") || known.has(key(page.url))) return;
+    if (!inScope(page.url, start.url, scope) || !/html/i.test(page.headers.get("content-type") ?? "") || known.has(key(page.url))) return;
     known.add(key(page.url));
     found.push(page);
     ctx.log.debug(`${page.url.pathname} (route from code)`);
@@ -601,7 +605,7 @@ async function findSourceMaps(ctx: Run, adapter: BundlerAdapter, assets: Map<str
 }
 
 function staticPrefix(origin: URL, assets: Map<string, Asset>): string {
-  const paths = [...assets.values()].map((a) => new URL(a.ref.url)).filter((u) => u.origin === origin.origin).map((u) => u.pathname);
+  const paths = [...assets.values()].filter((a) => a.ref.type !== "media").map((a) => new URL(a.ref.url)).filter((u) => u.origin === origin.origin).map((u) => u.pathname);
   return commonDirectory(paths);
 }
 
@@ -637,6 +641,11 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
     const base = { url, type: asset.ref.type, initiator: asset.ref.initiator };
     try {
       const raw = tree.add({ path: layout.raw(url), content: asset.body, kind: "raw", renamable: false, ...(asset.bytes ? { bytes: asset.bytes } : {}) });
+      if (asset.ref.type === "media") {
+        const file = tree.add({ path: layout.media(url), content: "", bytes: asset.bytes, kind: "media", renamable: false, noFormat: true });
+        out.entries.push({ ...base, localPath: file.path, status: "ok", via: "copy" });
+        continue;
+      }
       const map = maps.get(url);
       if (map) {
         if (!map.mapUrl.startsWith("data:")) tree.add({ path: layout.raw(map.mapUrl), content: map.raw, kind: "raw", renamable: false });
@@ -701,7 +710,11 @@ function describeDiagnostics(d: NonNullable<ReturnType<BundlerAdapter["parseChun
 function writeStyles(ctx: Run, unpacked: Unpacked, layout: Layout, tree: OutputTree): StylesOutput {
   const sources = new Set(unpacked.styles.flatMap((s) => [s.url, s.finalUrl]));
   if (!unpacked.styles.length) return { app: null, tailwind: null, sources };
-  const merged = mergeStyles(unpacked.styles.map((s) => ({ url: s.url, css: s.css })));
+  const media = new Map(unpacked.entries.filter((e) => e.type === "media" && e.localPath).map((e) => [e.url, e.localPath!]));
+  const merged = mergeStyles(unpacked.styles.map((s) => ({ url: s.url, css: rewriteStyleUrls(s.css, s.finalUrl, (url) => {
+    const path = media.get(url.href);
+    return path ? relativeImport(layout.stylesheet("app.css"), path) : null;
+  }) })));
   let tailwind: StylesOutput["tailwind"] = null;
   if (merged.tailwind) {
     const file = tree.add({ path: layout.stylesheet("tailwind.css"), content: merged.tailwind.css + "\n", kind: "style", renamable: false, noFormat: true });
@@ -1120,7 +1133,7 @@ function placeModules(
   const modules = all.filter((m) => !dropped(m));
 
   const naming = identifyAndRename(modules, (m) => keyOf(m.namespace, m.id), fingerprints);
-  const { identified, exportRenames, localRenames, libraryFunctions } = naming;
+  const { identified, exportRenames, localRenames, libraryFunctions, barrels } = naming;
   for (const mod of modules) {
     if (!mod.package) continue;
     const key = keyOf(mod.namespace, mod.id);
@@ -1243,7 +1256,8 @@ function placeModules(
     }
   }
   const groupOf = (mod: ModuleRecord): "app" | "library" => {
-    if (identified.has(keyOf(mod.namespace, mod.id)) || PACKAGES[names.get(keyOf(mod.namespace, mod.id))!]) return "library";
+    const key = keyOf(mod.namespace, mod.id);
+    if (identified.has(key) || barrels.has(key) || PACKAGES[names.get(key)!]) return "library";
     return looksLikeApp(mod) ? "app" : "library";
   };
   const pathOf = new Map<string, string>();
@@ -1262,6 +1276,8 @@ function placeModules(
       if (!byKey.get(key)?.package || (specifierCount.get(library.specifier) ?? 0) < 2) specifierOf.set(key, library.specifier);
     } else if (library) {
       pathOf.set(key, layout.packageFile(`${library.package}/${library.file.replace(/\.[cm]?js$/, "")}.js`));
+    } else if (barrels.has(key)) {
+      pathOf.set(key, layout.packageFile(`${barrels.get(key)}/_unmatched.js`));
     } else if (groupOf(mod) === "library" && ownerPackage.has(key)) {
       pathOf.set(key, layout.packageFile(`${ownerPackage.get(key)}/${safeSegment(names.get(key)!)}.js`));
     } else {
@@ -1370,7 +1386,7 @@ function placeModules(
     });
   }
   writeMissingStubs(missing, layout, tree);
-  if (missing.length) ctx.log.warn(`${count(new Set(missing.map((m) => m.missingId)).size, "module")} imported but not loaded (stubs in _chunks/_missing/)`);
+  if (missing.length) ctx.log.warn(`${count(new Set(missing.map((m) => m.missingId)).size, "module")} referenced but not recovered (stubs in _chunks/_missing/)`);
   const written = out.filter((m) => m.localPath);
   const app = written.filter((m) => m.group === "app").length;
   ctx.log.debug(`${count(written.length, "module")}: ${app} app, ${written.length - app} library`);
@@ -1435,13 +1451,13 @@ function writeMissingStubs(missing: Coverage["missingModules"], layout: Layout, 
   const byId = new Map<string, string[]>();
   for (const m of missing) byId.set(m.missingId, [...(byId.get(m.missingId) ?? []), m.module]);
   for (const [id, users] of byId) {
-    const message = `unbundle: module ${id} was imported by ${users.join(", ")} but its chunk was not loaded; see .unbundle/manifest.json#coverage`;
+    const message = `unbundle: module ${id} was imported by ${users.join(", ")} but it was not recovered (its chunk was not loaded or could not be unpacked); see .unbundle/manifest.json#coverage`;
     tree.add({ path: layout.missingModule(id), content: `throw new Error(${JSON.stringify(message)});\n`, kind: "module", renamable: false });
   }
   const lines = [...byId].map(([id, users]) => `- module ${id}: imported by ${users.map((u) => `\`${u}\``).join(", ")}`);
   tree.add({
     path: layout.missingModule("README.md"),
-    content: `# Modules that were referenced but not recovered\n\nTheir chunks were never loaded, so the code is incomplete here. Details: \`.unbundle/manifest.json\` -> \`coverage.missingModules\`.\n\n${lines.join("\n")}\n`,
+    content: `# Modules that were referenced but not recovered\n\nTheir chunks were not loaded or could not be unpacked, so the code is incomplete here. Details: \`.unbundle/manifest.json\` -> \`coverage.missingModules\`.\n\n${lines.join("\n")}\n`,
     kind: "data",
     renamable: false,
   });
@@ -1519,7 +1535,8 @@ function coverageReport(
   }
   const unfetchedChunkIds = safe(ctx, "coverage", () => adapter.coverage?.(discover).unfetchedChunkIds ?? [], []);
   const failedResources = entries.filter((e) => e.status === "failed" && e.type !== "document").map((e) => e.url);
-  const incomplete = unresolvedLoaders.length + missingModules.length + unfetchedChunkIds.length + seenButNotLoaded.length + failedResources.length > 0;
+  const unrecoveredChunks = [...new Set(entries.filter((e) => e.parse === "partial" || e.parse === "raw").map((e) => e.url))];
+  const incomplete = unrecoveredChunks.length + unresolvedLoaders.length + missingModules.length + unfetchedChunkIds.length + seenButNotLoaded.length + failedResources.length > 0;
   return {
     status: incomplete ? "possibly-incomplete" : "complete",
     unresolvedLoaders,
@@ -1528,6 +1545,7 @@ function coverageReport(
     unfetchedChunkIds,
     seenButNotLoaded,
     failedResources,
+    unrecoveredChunks,
     ...(backendRequests.size ? { backendRequests: [...backendRequests.values()] } : {}),
   };
 }
@@ -1538,9 +1556,12 @@ function measureQuality(ctx: Run, tree: OutputTree, modules: Manifest["modules"]
   const mangled = { app: { total: 0, mangled: 0 }, library: { total: 0, mangled: 0 } };
   const boilerplate = { defineExports: 0, exportsAssignments: 0, requireCalls: 0, indirectCalls: 0 };
   const hasModules = tree.all().some((f) => f.kind === "module");
+  let shortClassNames = 0;
+  let libraryBytesInApp = 0;
   for (const file of tree.all()) {
     if ((file.kind !== "module" && file.kind !== "script") || file.path.includes("/_missing/")) continue;
-    const library = file.library || /(^|\/)(node_modules|vendor)\//.test(file.path) || (file.kind === "script" && hasModules);
+    const inVendor = /(^|\/)(node_modules|vendor)\//.test(file.path);
+    const library = file.library || inVendor || (file.kind === "script" && hasModules);
     const bucket = library ? mangled.library : mangled.app;
     try {
       const counts = mangledRatio(file.content, file.path);
@@ -1549,12 +1570,16 @@ function measureQuality(ctx: Run, tree: OutputTree, modules: Manifest["modules"]
     } catch (err) {
       ctx.report.warn({ stage: "quality", path: file.path, message: errorMessage(err) });
     }
+    if (!inVendor && file.library) libraryBytesInApp += file.content.length;
+    if (!library) shortClassNames += [...file.content.matchAll(/\bclass\s+([A-Za-z_$][\w$]?)\b/g)].length;
     const found = boilerplateCounts(file.content);
     for (const key of Object.keys(boilerplate) as Array<keyof typeof boilerplate>) boilerplate[key] += found[key];
   }
   return {
     readableModuleNames: ratio(written.filter((m) => !m.name.startsWith("module-")).length, written.length),
     mangledIdentifiers: { app: ratio(mangled.app.mangled, mangled.app.total), library: ratio(mangled.library.mangled, mangled.library.total) },
+    shortClassNames,
+    libraryBytesInApp,
     boilerplate,
     identifiedPackages: [...new Set([...modules.flatMap((m) => (m.identifiedAs ? [m.identifiedAs.package] : [])), ...inlinedPackages])].sort(),
     degradedChunks: files.filter((f) => f.parse === "partial" || f.parse === "raw").length,

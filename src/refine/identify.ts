@@ -2,13 +2,16 @@ import type { ModuleRecord } from "../types.ts";
 import { behaviorNames, constantNames, factoryResultNames } from "./analyze.ts";
 import { nameCommonJsWrappers } from "./cjs.ts";
 import { displayNameExports, importPackageFunctions, outlineIifes, readableLocalExports, renameExports, renameLocals } from "./cleanup.ts";
+import { renameIdentifiers } from "./rename.ts";
 import {
+  buildClassIndex,
   buildFunctionIndex,
+  concatenatedFiles,
+  dominantConcatenated,
   entryExports,
   packageFamily,
   exportNames,
   hasForeignExport,
-  identifyConcatenated,
   identifyByNames,
   packageFeatureSet,
   identifySmall,
@@ -16,12 +19,15 @@ import {
   identifyModule,
   idiomPrints,
   libraryExports,
+  matchClasses,
   matchFunctions,
   matchLocals,
   printModule,
+  type ClassIndex,
   type FingerprintDb,
   type FunctionIndex,
   type Identification,
+  type LibraryFile,
   type ModulePrint,
 } from "./fingerprint.ts";
 
@@ -35,6 +41,8 @@ export interface IdentifyResult {
   libraryPackages: Map<string, number>;
   namespaces: Map<string, string>;
   mixed: Map<string, string>;
+  /** Concatenated library barrels that are not one file. The value is the package; the body is written to vendor/<package>/_unmatched.js. */
+  barrels: Map<string, string>;
   warnings: Array<{ module: string; message: string }>;
 }
 
@@ -125,8 +133,59 @@ function merge(into: Map<string, Map<string, string>>, key: string, renames: Map
   if (renames.size) into.set(key, new Map([...(into.get(key) ?? []), ...renames]));
 }
 
+function barrelPackage(parts: readonly LibraryFile[]): string {
+  const counts = new Map<string, number>();
+  for (const file of parts) counts.set(file.package, (counts.get(file.package) ?? 0) + file.features.length);
+  return [...counts].sort((a, b) => b[1] - a[1])[0]![0];
+}
+
+function applyClassMatches(mod: ModuleRecord, key: string, index: ClassIndex, samePackage: string | null, result: IdentifyResult): void {
+  let print: ModulePrint;
+  try {
+    print = printModule(mod.code);
+  } catch {
+    return;
+  }
+  const classes = (print.classes ?? []).filter((cls) => cls.name.length <= 3 || /^_?(Component|Context)\d+$/.test(cls.name));
+  if (!classes.length || !index.classes.length) return;
+  const taken = new Set([...print.locals, ...print.exports, ...(print.classes ?? [])].map((item) => item.name));
+  const matches = matchClasses(classes, index);
+  const renames = pick(matches, taken);
+  if (!renames.size) return;
+  try {
+    mod.code = renameLocals(mod.code, renames);
+  } catch (err) {
+    result.warnings.push({ module: mod.id, message: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  merge(result.localRenames, key, renames);
+  const imports = new Map<string, string>();
+  for (const [from, to] of renames) {
+    const match = matches.get(from);
+    if (!match) continue;
+    result.libraryFunctions.set(to, match.package);
+    result.libraryPackages.set(match.package, (result.libraryPackages.get(match.package) ?? 0) + 1);
+    if (samePackage !== match.package) imports.set(to, match.package);
+  }
+  if (imports.size) {
+    try {
+      mod.code = importPackageFunctions(mod.code, imports);
+    } catch (err) {
+      result.warnings.push({ module: mod.id, message: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (mod.origin === "app" || mod.origin === "bundle") {
+    try {
+      const again = renameIdentifiers(mod.code);
+      if (again.renamed && !again.violations?.length) mod.code = again.code;
+    } catch (err) {
+      result.warnings.push({ module: mod.id, message: err instanceof Error ? err.message : String(err) });
+    }
+  }
+}
+
 export function identifyAndRename(modules: ModuleRecord[], keyOf: (m: ModuleRecord) => string, db: FingerprintDb): IdentifyResult {
-  const result: IdentifyResult = { identified: new Map(), exportRenames: new Map(), localRenames: new Map(), libraryFunctions: new Map(), libraryPackages: new Map(), namespaces: new Map(), mixed: new Map(), warnings: [] };
+  const result: IdentifyResult = { identified: new Map(), exportRenames: new Map(), localRenames: new Map(), libraryFunctions: new Map(), libraryPackages: new Map(), namespaces: new Map(), mixed: new Map(), barrels: new Map(), warnings: [] };
   const index = buildFunctionIndex(db);
   const families = new Map<string, FunctionIndex>();
   const familyIndex = (name: string) => {
@@ -134,6 +193,14 @@ export function identifyAndRename(modules: ModuleRecord[], keyOf: (m: ModuleReco
     if (!found) families.set(name, (found = buildFunctionIndex(db, packageFamily(name))));
     return found;
   };
+  const classFamilies = new Map<string, ClassIndex>();
+  const classIndexFor = (name?: string) => {
+    const key = name ?? "*";
+    let found = classFamilies.get(key);
+    if (!found) classFamilies.set(key, (found = buildClassIndex(db, name ? packageFamily(name) : undefined)));
+    return found;
+  };
+  const barrelParts = new Map<string, LibraryFile[]>();
   const prints = new Map<string, ModulePrint>();
   const byFeatures = new Map<string, Identification>();
   for (const mod of modules) {
@@ -141,11 +208,24 @@ export function identifyAndRename(modules: ModuleRecord[], keyOf: (m: ModuleReco
     try {
       const print = printModule(mod.code);
       prints.set(keyOf(mod), print);
-      const library = identifyModule(print, db, exportNames(mod.code)) ?? identifyConcatenated(print, db);
-      if (library) byFeatures.set(keyOf(mod), library);
+      const library = identifyModule(print, db, exportNames(mod.code));
+      if (library) {
+        byFeatures.set(keyOf(mod), library);
+        continue;
+      }
+      const parts = concatenatedFiles(print, db);
+      const dominant = dominantConcatenated(print, parts);
+      if (dominant) byFeatures.set(keyOf(mod), dominant);
+      else if (parts.length) barrelParts.set(keyOf(mod), parts);
     } catch (err) {
       result.warnings.push({ module: mod.id, message: err instanceof Error ? err.message : String(err) });
     }
+  }
+  for (const [key, parts] of barrelParts) {
+    const pkg = barrelPackage(parts);
+    result.barrels.set(key, pkg);
+    result.mixed.set(key, pkg);
+    result.libraryPackages.set(pkg, (result.libraryPackages.get(pkg) ?? 0) + 3);
   }
   const knownFeatures = packageFeatureSet(db, new Set([...byFeatures.values()].map((l) => l.package)));
   for (const mod of modules) {
@@ -287,6 +367,9 @@ export function identifyAndRename(modules: ModuleRecord[], keyOf: (m: ModuleReco
           merge(result.localRenames, key, constants);
         }
       }
+      const classOwner = found?.package ?? result.barrels.get(key);
+      const classIndex = barrelParts.has(key) ? buildClassIndex({ version: db.version, files: barrelParts.get(key)! }) : classIndexFor(classOwner);
+      applyClassMatches(mod, key, classIndex, found?.package ?? null, result);
     } catch (err) {
       result.warnings.push({ module: mod.id, message: err instanceof Error ? err.message : String(err) });
     }

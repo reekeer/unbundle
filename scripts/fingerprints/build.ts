@@ -1,7 +1,7 @@
 import { rmSync } from "node:fs";
 import { build, readRules } from "@reekeer/sigdb";
 import { join, relative, resolve } from "node:path";
-import { COMPONENT_INDEX, FINGERPRINTS_PATH, FUNCTION_INDEX } from "../../src/refine/fingerprint.ts";
+import { CLASS_INDEX, COMPONENT_INDEX, FINGERPRINTS_PATH, FUNCTION_INDEX } from "../../src/refine/fingerprint.ts";
 import { buildIcons } from "./icons.ts";
 import { componentRules, extractLibraries, FINGERPRINTS_BUILD, packageRules } from "./extract.ts";
 
@@ -16,6 +16,7 @@ rmSync(SOURCES, { recursive: true, force: true });
 for (const pkg of packages) {
   await Bun.write(join(SOURCES, "files", pkg.source), `${JSON.stringify(pkg.files, null, 1)}\n`);
   await Bun.write(join(SOURCES, "functions", pkg.source), `${JSON.stringify(pkg.functions, null, 1)}\n`);
+  await Bun.write(join(SOURCES, "classes", pkg.source), `${JSON.stringify(pkg.classes, null, 1)}\n`);
 }
 const components = componentRules(MODULES);
 await Bun.write(join(SOURCES, "components.json"), `${JSON.stringify(components, null, 1)}\n`);
@@ -24,6 +25,7 @@ const result = build(readRules(join(SOURCES, "files")), FINGERPRINTS_PATH, {
   groups,
   indexes: {
     [FUNCTION_INDEX]: { rules: readRules(join(SOURCES, "functions")), groups: indexes[FUNCTION_INDEX]!.groups },
+    [CLASS_INDEX]: { rules: readRules(join(SOURCES, "classes")), groups: indexes[CLASS_INDEX]!.groups },
     [COMPONENT_INDEX]: { rules: components, groups: indexes[COMPONENT_INDEX]!.groups },
   },
   metadata: { ...metadata, packages: packages.map((p) => p.package).sort() },

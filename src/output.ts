@@ -117,6 +117,10 @@ export class Layout {
     return `${this.external(url)}${withQuery(path.replace(/^\/?(chunks|css|js|assets|static)\//, ""), url.search)}`;
   }
 
+  media(href: string): string {
+    return posix.join(DIRS.js, "assets/media", safeRelativePath(this.short(new URL(href)).replace(/^media\//, "")));
+  }
+
   style(href: string): string {
     return posix.join(DIRS.css, safeRelativePath(this.short(new URL(href))));
   }
@@ -169,7 +173,7 @@ export function repointImports(tree: OutputTree, from: string, to: string, skip:
   const bare = from.replace(/\.[^./]+$/, "");
   for (const file of tree.all()) {
     if (skip.has(file.path) || !/\.(m?[jt]sx?|vue)$/.test(file.path)) continue;
-    const next = file.content.replace(/(\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)(["'])(\.{1,2}\/[^"']+)\2/g, (whole, lead: string, quote: string, spec: string) => {
+    const next = file.content.replace(/(\bfrom\s*|\b(?:import|require)\s*\(\s*|\bimport\s+)(["'])(\.{1,2}\/[^"']+)\2/g, (whole, lead: string, quote: string, spec: string) => {
       const target = posix.normalize(posix.join(posix.dirname(file.path), spec));
       if (target !== from && target !== bare) return whole;
       return `${lead}${quote}${relativeImport(file.path, to)}${quote}`;
@@ -195,7 +199,12 @@ export class OutputTree {
   }
 
   remove(path: string): void {
-    this.files.delete(path);
+    if (!this.files.delete(path)) return;
+    this.dirs.clear();
+    for (const current of this.files.keys()) {
+      const parts = current.split("/");
+      for (let i = 1; i < parts.length; i++) this.dirs.add(parts.slice(0, i).join("/"));
+    }
   }
 
   all(): OutputFile[] {

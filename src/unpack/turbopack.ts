@@ -24,7 +24,7 @@ export function parseTurbopackChunk(code: string): TurbopackChunk | null {
   traverse(ast, {
     CallExpression(path) {
       const { callee, arguments: args } = path.node;
-      if (!t.isMemberExpression(callee) || literalKey(callee.property) !== "push" || path.getFunctionParent()) return;
+      if (!t.isMemberExpression(callee) || literalKey(callee.property) !== "push" || !inChunkScope(path)) return;
       if (!CHUNK_GLOBAL.test(print(callee.object))) return;
       chunk.containers++;
       const payload = args[0];
@@ -38,6 +38,14 @@ export function parseTurbopackChunk(code: string): TurbopackChunk | null {
     },
   });
   return chunk.containers ? chunk : null;
+}
+
+function inChunkScope(path: NodePath): boolean {
+  for (let parent = path.getFunctionParent(); parent; parent = parent.getFunctionParent()) {
+    const call = parent.parentPath;
+    if (!isFactory(parent.node) || !call?.isCallExpression() || call.node.callee !== parent.node || parent.node.params.length) return false;
+  }
+  return true;
 }
 
 function collect(elements: Array<t.Node | null>, into: TurbopackChunk, named: Map<string, t.FunctionExpression>): void {
@@ -54,6 +62,8 @@ function collect(elements: Array<t.Node | null>, into: TurbopackChunk, named: Ma
       else into.notes.push(`factory without module id: ${snippetOf(el)}`);
       into.shape = "turbopack-flat";
       pending = [];
+    } else if (t.isArrayExpression(el) && !pending.length) {
+      collect(el.elements, into, named);
     } else if (t.isObjectExpression(el)) {
       const runtime = readRuntime(el);
       if (runtime) {
@@ -99,7 +109,7 @@ function readRuntime(obj: t.ObjectExpression): TurbopackChunk["runtime"] {
 
 const IMPORTERS = new Set(["i", "r"]);
 
-export function rewriteTurbopackFactory(state: RewriteState): void {
+export function rewriteTurbopackFactory(state: RewriteState, targeted?: (id: string | null, exports: RewriteState["exports"]) => void): void {
   const { fn } = state;
   const ctxName = renameParam(fn, 0, "__turbopack_context__");
   renameParam(fn, 1, "module");
@@ -129,7 +139,10 @@ export function rewriteTurbopackFactory(state: RewriteState): void {
       state.deps.add(id);
       call.replaceWith(dynamicImport(id));
     } else if (method === "s" && t.isArrayExpression(args[0])) {
-      collectEsmExports(state, args[0]);
+      const exports: RewriteState["exports"] = [];
+      collectEsmExports({ ...state, exports }, args[0]);
+      if (targeted) targeted(literalId(args[1]), exports);
+      else state.exports.push(...exports);
       removeCall(call);
     } else if (method === "v" && args[0] && t.isExpression(args[0])) {
       rewriteExportValue(state, call, args[0]);
@@ -218,6 +231,36 @@ export function unpackTurbopackChunk(code: string, chunkUrl: string): ChunkParse
   for (const { ids, factory } of chunk.factories) {
     const [primary, ...aliases] = ids as [string, ...string[]];
     try {
+      let hasMergedExports = false;
+      const context = factory.params[0];
+      t.traverseFast(factory.body, (node) => {
+        if (!t.isCallExpression(node) || !t.isMemberExpression(node.callee) || !t.isIdentifier(context)) return;
+        if (!t.isIdentifier(node.callee.object, { name: context.name }) || literalKey(node.callee.property) !== "s") return;
+        const target = literalId(node.arguments[1]);
+        if (target !== null && (ids.length > 1 || target !== primary)) hasMergedExports = true;
+      });
+      if (hasMergedExports) {
+        const sharedId = `${primary}~shared`;
+        const exportsById = new Map<string, Array<{ exported: string; shared: string }>>();
+        const built = buildModule(factory, (state) => rewriteTurbopackFactory(state, (target, exports) => {
+          const id = target ?? primary;
+          const list = exportsById.get(id) ?? [];
+          exportsById.set(id, list);
+          const group = [...exportsById.keys()].indexOf(id);
+          for (const spec of exports) {
+            const shared = `__module_${group}_${list.length}`;
+            list.push({ exported: spec.exported, shared });
+            state.exports.push({ ...spec, exported: shared });
+          }
+        }));
+        modules.push({ id: sharedId, namespace: "turbopack", chunkUrl, code: built.code, deps: built.deps });
+        for (const id of new Set([...ids, ...exportsById.keys()])) {
+          const specs = (exportsById.get(id) ?? []).map(({ exported, shared }) => t.exportSpecifier(t.identifier(shared), t.isValidIdentifier(exported) ? t.identifier(exported) : t.stringLiteral(exported)));
+          const code = print(t.exportNamedDeclaration(null, specs, t.stringLiteral(moduleSpecifier(sharedId))));
+          modules.push({ id, namespace: "turbopack", chunkUrl, code, deps: [sharedId] });
+        }
+        continue;
+      }
       const built = buildModule(factory, rewriteTurbopackFactory);
       modules.push({ id: primary, namespace: "turbopack", chunkUrl, code: built.code, deps: built.deps });
     } catch (err) {

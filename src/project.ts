@@ -413,6 +413,6 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   const recommendations = [...(vue ? ["Vue.volar"] : []), ...(svelte ? ["svelte.svelte-vscode"] : []), ...(info.adapter === "astro" ? ["astro-build.astro-vscode"] : [])];
   if (recommendations.length) add(".vscode/extensions.json", json({ recommendations }));
   const hidden = { ".chunks": true, ".unbundle": true };
-  add(".vscode/settings.json", json({ "files.exclude": hidden, "search.exclude": { ...hidden, "html/*.standalone.html": true } }));
+  add(".vscode/settings.json", json({ "files.exclude": { ...hidden, ".unbundle": false }, "search.exclude": { ...hidden, "html/*.standalone.html": true } }));
   return written;
 }

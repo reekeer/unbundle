@@ -10,6 +10,12 @@ export interface FunctionPrint {
   links?: string[];
 }
 
+export interface ClassPrint {
+  name: string;
+  features: string[];
+  methods?: string[];
+}
+
 export interface ModulePrint {
   features: string[];
   exports: FunctionPrint[];
@@ -18,6 +24,7 @@ export interface ModulePrint {
   singleUse?: string[];
   calls?: Record<string, string[]>;
   shortLocals?: FunctionPrint[];
+  classes?: ClassPrint[];
 }
 
 export interface LibraryFile {
@@ -30,6 +37,7 @@ export interface LibraryFile {
   exports: FunctionPrint[];
   names?: string[];
   locals?: FunctionPrint[];
+  classes?: ClassPrint[];
 }
 
 export interface FingerprintDb {
@@ -42,6 +50,7 @@ export interface FingerprintDb {
 export const FINGERPRINTS_PATH = fileURLToPath(new URL("../../fingerprints.sigdb", import.meta.url));
 export const FINGERPRINT_SCHEMA = 1;
 export const FUNCTION_INDEX = "functions";
+export const CLASS_INDEX = "classes";
 export const COMPONENT_INDEX = "components";
 export const COMPONENT_GROUP = "names";
 
@@ -53,6 +62,7 @@ export interface LibraryComponent {
 }
 export const FILE_GROUPS = { features: {} };
 export const FUNCTION_GROUPS = { features: {}, links: {} };
+export const CLASS_GROUPS = { features: {} };
 
 export function fileKey(file: Pick<LibraryFile, "package" | "version" | "file">): string {
   return `${file.package}@${file.version}/${file.file}`;
@@ -113,6 +123,17 @@ export function fingerprintsFromSigdb(sigdb: Database): FingerprintDb {
       if (!owner) return;
       const print: FunctionPrint = links[i]!.length ? { name: data.name, features: features[i]!.sort(), links: links[i]!.sort() } : { name: data.name, features: features[i]!.sort() };
       (data.kind === "export" ? owner.exports : owner.locals!).push(print);
+    });
+  }
+  if (sigdb.indexNames.includes(CLASS_INDEX)) {
+    const classes = sigdb.index(CLASS_INDEX);
+    const features = patternsByItem(classes).get("features")!;
+    classes.items.forEach((item, i) => {
+      const data = item.data as { name: string; file: string; methods?: string[] };
+      const owner = byKey.get(data.file);
+      if (!owner) return;
+      const print: ClassPrint = data.methods?.length ? { name: data.name, features: features[i]!.sort(), methods: data.methods } : { name: data.name, features: features[i]!.sort() };
+      (owner.classes ??= []).push(print);
     });
   }
   const components = new Map<string, LibraryComponent>();
@@ -285,6 +306,28 @@ function functionFeatures(fn: Printable): string[] {
   return [...set].sort();
 }
 
+function classMethodName(member: t.ClassBody["body"][number]): string | null {
+  if (!("key" in member) || ("computed" in member && member.computed) || t.isPrivateName(member.key)) return null;
+  if (t.isClassMethod(member) && member.kind === "constructor") return null;
+  const key = literalKey(member.key);
+  return key && key.length > 2 ? key : null;
+}
+
+function classMarkers(node: t.Class): { features: string[]; methods: string[] } {
+  const features = new Set<string>();
+  const methods: string[] = [];
+  const ctor = node.body.body.find((member): member is t.ClassMethod => t.isClassMethod(member) && member.kind === "constructor");
+  features.add(`A:${ctor?.params.length ?? 0}`);
+  if (t.isIdentifier(node.superClass) && node.superClass.name.length > 2) features.add(`C:${node.superClass.name}`);
+  for (const member of node.body.body) {
+    const name = classMethodName(member);
+    if (!name) continue;
+    features.add(`M:${name}`);
+    methods.push(name);
+  }
+  return { features: [...features], methods };
+}
+
 function valuePrint(path: NodePath | null | undefined): string[] | null {
   const init = path?.isVariableDeclarator() ? path.node.init : null;
   if (!(t.isCallExpression(init) || t.isNewExpression(init))) return null;
@@ -324,6 +367,7 @@ function computePrint(code: string): ModulePrint {
   const singleUse: string[] = [];
   const calls: Record<string, string[]> = {};
   const shortLocals: FunctionPrint[] = [];
+  const classes: ClassPrint[] = [];
   traverse(ast, {
     Program(program) {
       program.traverse({
@@ -388,31 +432,67 @@ function computePrint(code: string): ModulePrint {
           else if (decl.isIdentifier()) exported("default", decl.node.name);
         }
       }
+      program.traverse({
+        Class(path) {
+          const id = path.node.id?.name ?? (path.parentPath?.isVariableDeclarator() && t.isIdentifier(path.parentPath.node.id) ? path.parentPath.node.id.name : null);
+          if (!id) return;
+          const set = new Set<string>();
+          collect(path, set);
+          const markers = classMarkers(path.node);
+          for (const feature of markers.features) set.add(feature);
+          classes.push(markers.methods.length ? { name: id, features: [...set].sort(), methods: markers.methods } : { name: id, features: [...set].sort() });
+          path.skip();
+        },
+      });
       program.stop();
     },
   });
-  return { features: [...features].sort(), exports, locals, known: [...known], singleUse, calls, shortLocals };
+  return { features: [...features].sort(), exports, locals, known: [...known], singleUse, calls, shortLocals, classes };
 }
 
 const CONCAT_MIN_FEATURES = 30;
 const CONCAT_CONTAINMENT = 0.8;
 const CONCAT_COVERAGE = 0.6;
 
-export function identifyConcatenated(print: ModulePrint, db: FingerprintDb): Identification | null {
+export function concatenatedFiles(print: ModulePrint, db: FingerprintDb): LibraryFile[] {
   const own = distinctive(print.features);
-  if (own.length < CONCAT_MIN_FEATURES * 2) return null;
+  if (own.length < CONCAT_MIN_FEATURES * 2) return [];
   const mine = new Set(own);
   const parts = [...candidates(print, db)].filter((file) => {
     const theirs = fileDistinctive(file).list;
     return theirs.length >= CONCAT_MIN_FEATURES && containment(theirs, mine) >= CONCAT_CONTAINMENT;
   });
-  if (parts.length < 2) return null;
+  if (parts.length < 2) return [];
   const covered = new Set<string>();
   for (const file of parts) for (const f of fileDistinctive(file).list) if (mine.has(f)) covered.add(f);
-  const coverage = covered.size / own.length;
-  if (coverage < CONCAT_COVERAGE) return null;
+  return covered.size / own.length < CONCAT_COVERAGE ? [] : parts;
+}
+
+/** One contained file accounts for the module. A mash of several files returns null so the caller can split it. */
+export function dominantConcatenated(print: ModulePrint, parts: readonly LibraryFile[]): Identification | null {
+  if (parts.length < 2) return null;
+  const own = distinctive(print.features);
+  let best: { file: LibraryFile; cover: number } | null = null;
+  for (const file of parts) {
+    const cover = containment(own, fileDistinctive(file).set);
+    if (!best || cover > best.cover) best = { file, cover };
+  }
+  if (!best || best.cover < CONCAT_CONTAINMENT) return null;
+  const entry = best.file;
+  return { package: entry.package, file: entry.file, entry: entry.entry, ...(entry.specifier ? { specifier: entry.specifier } : {}), confidence: Number(best.cover.toFixed(3)) };
+}
+
+export function identifyConcatenated(print: ModulePrint, db: FingerprintDb): Identification | null {
+  const parts = concatenatedFiles(print, db);
+  if (!parts.length) return null;
+  const dominant = dominantConcatenated(print, parts);
+  if (dominant) return dominant;
+  const own = distinctive(print.features);
+  const mine = new Set(own);
+  const covered = new Set<string>();
+  for (const file of parts) for (const f of fileDistinctive(file).list) if (mine.has(f)) covered.add(f);
   const entry = parts.filter((f) => f.specifier).sort((a, b) => b.features.length - a.features.length)[0] ?? parts.sort((a, b) => b.features.length - a.features.length)[0]!;
-  return { package: entry.package, file: entry.file, entry: entry.entry, ...(entry.specifier ? { specifier: entry.specifier } : {}), confidence: Number(coverage.toFixed(3)) };
+  return { package: entry.package, file: entry.file, entry: entry.entry, ...(entry.specifier ? { specifier: entry.specifier } : {}), confidence: Number((covered.size / own.length).toFixed(3)) };
 }
 
 const GENERIC_EXPORT = /^(default|__esModule|[\w$]{1,2})$/;
@@ -778,6 +858,75 @@ export function matchLocals(
 
 const entriesByDb = new WeakMap<FingerprintDb, Map<string, Set<string>>>();
 const versionsByDb = new WeakMap<FingerprintDb, Map<string, string>>();
+
+export interface ClassIndex {
+  classes: Array<ClassPrint & { package: string }>;
+  byFeature: Map<string, number[]>;
+}
+
+const CLASS_INDEXES = new WeakMap<FingerprintDb, ClassIndex>();
+
+function classScoreFeatures(features: readonly string[]): string[] {
+  return features.filter((feature) => !feature.startsWith("A:") && !feature.startsWith("C:") && !/^P:(length|call|apply|prototype|push|then|default|exports)$/.test(feature));
+}
+
+export function buildClassIndex(db: FingerprintDb, accept?: (pkg: string) => boolean): ClassIndex {
+  if (!accept) {
+    const cached = CLASS_INDEXES.get(db);
+    if (cached) return cached;
+  }
+  const classes = db.files.filter((file) => !accept || accept(file.package)).flatMap((file) =>
+    (file.classes ?? []).filter((cls) => cls.name.length > 2 && classScoreFeatures(cls.features).length >= 4).map((cls) => ({ ...cls, package: file.package })),
+  );
+  const byFeature = new Map<string, number[]>();
+  classes.forEach((cls, index) => {
+    for (const feature of classScoreFeatures(cls.features)) {
+      const list = byFeature.get(feature);
+      if (list) list.push(index);
+      else byFeature.set(feature, [index]);
+    }
+  });
+  const index = { classes, byFeature };
+  if (!accept) CLASS_INDEXES.set(db, index);
+  return index;
+}
+
+const CLASS_METHOD_MIN = 4;
+
+export function matchClasses(mine: ClassPrint[], index: ClassIndex): Map<string, { name: string; package: string; confidence: number }> {
+  const out = new Map<string, { name: string; package: string; confidence: number }>();
+  for (const cls of mine) {
+    if (cls.name.length > 3 && !/^_?(Component|Context)\d+$/.test(cls.name)) continue;
+    const features = classScoreFeatures(cls.features);
+    const methods = features.filter((feature) => feature.startsWith("M:"));
+    if (methods.length < CLASS_METHOD_MIN && features.length < 8) continue;
+    const shortlist = new Set<number>();
+    const lists = features.map((feature) => index.byFeature.get(feature) ?? []).filter((list) => list.length).sort((a, b) => a.length - b.length);
+    lists.forEach((list, i) => {
+      if (list.length <= RARE_FEATURE || i < 2) for (const n of list) shortlist.add(n);
+    });
+    const byName = new Map<string, { score: number; contained: number; package: string }>();
+    for (const i of shortlist) {
+      const candidate = index.classes[i]!;
+      const theirs = classScoreFeatures(candidate.features);
+      const score = jaccard(features, theirs);
+      const set = new Set(theirs);
+      const contained = features.filter((feature) => set.has(feature)).length / features.length;
+      const methodSet = new Set(theirs.filter((feature) => feature.startsWith("M:")));
+      const methodCover = methods.length ? methods.filter((feature) => methodSet.has(feature)).length / methods.length : 1;
+      if (methodCover < 0.8) continue;
+      if (score > (byName.get(candidate.name)?.score ?? 0)) byName.set(candidate.name, { score, contained, package: candidate.package });
+    }
+    const ranked = [...byName].sort((a, b) => b[1].score - a[1].score);
+    const [best, second] = ranked;
+    if (!best) continue;
+    const margin = best[1].score - (second?.[1].score ?? 0);
+    const exact = best[1].score >= FUNCTION_THRESHOLD && margin >= 0.1;
+    const shaken = features.length >= 8 && best[1].contained >= 0.85 && best[1].score >= 0.45 && margin >= 0.3;
+    if (exact || shaken) out.set(cls.name, { name: best[0], package: best[1].package, confidence: Number(best[1].score.toFixed(3)) });
+  }
+  return out;
+}
 const REEXPORTS: Record<string, string[]> = { vue: ["@vue/runtime-dom"], "@vue/runtime-dom": ["@vue/runtime-core"], "@vue/runtime-core": ["@vue/reactivity"] };
 
 function selectedVersions(db: FingerprintDb): ReadonlyMap<string, string> {
@@ -801,7 +950,7 @@ export function entryExports(db: FingerprintDb, pkg: string, withDefault = false
   let names = entries.get(key);
   if (!names) {
     const versions = selectedVersions(db);
-    names = new Set(db.files.filter((f) => f.specifier === pkg && f.version === (version ?? versions.get(f.package) ?? "")).flatMap((f) => [...(f.names ?? []), ...f.exports.map((e) => e.name)]));
+    names = new Set(db.files.filter((f) => f.specifier === pkg && f.version === (version ?? versions.get(f.package) ?? "")).flatMap((f) => [...(f.names ?? []), ...f.exports.map((e) => e.name), ...(f.classes ?? []).map((cls) => cls.name)]));
     if (names.size) for (const inner of REEXPORTS[pkg] ?? []) for (const name of entryExports(db, inner)) names.add(name);
     if (!withDefault) names.delete("default");
     entries.set(key, names);

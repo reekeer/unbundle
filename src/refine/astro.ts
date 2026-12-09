@@ -971,7 +971,7 @@ function importers(tree: OutputTree): Map<string, Set<string>> {
   };
   for (const file of tree.all()) {
     if (!/\.(m?[jt]sx?|vue|astro|svelte)$/.test(file.path)) continue;
-    for (const match of file.content.matchAll(/(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+|\bsrc=)["'](\.\.?\/[^"']+)["']/g)) {
+    for (const match of file.content.matchAll(/(?:\bfrom\s*|\b(?:import|require)\s*\(\s*|\bimport\s+|\bsrc=)["'](\.\.?\/[^"']+)["']/g)) {
       const target = resolve(file.path, match[1]!);
       if (target && target !== file.path) out.set(target, new Set([...(out.get(target) ?? []), file.path]));
     }

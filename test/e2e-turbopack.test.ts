@@ -6,6 +6,22 @@ import { BASE, identified, runSite, serve, serveDirectory, TIMEOUT } from "./sup
 import { brokenImports, exists, modulePath, read, runOn, unresolvedModules } from "./support/run.ts";
 
 describe("next (turbopack)", () => {
+  test("merged factories retain module-specific exports and resolvable deferred imports", async () => {
+    const root = await mkdtemp(join(tmpdir(), "unbundle-merged-site-"));
+    try {
+      await Bun.write(join(root, "index.html"), '<html><script src="/_next/static/chunks/app.js"></script></html>');
+      await Bun.write(join(root, "_next/static/chunks/app.js"), `(()=>{globalThis.TURBOPACK.push([document.currentScript,[1,2,t=>{let count=0;t.s(["value",()=>count,"add",0,()=>++count],1);t.s(["value",0,"other","read",0,()=>count],2)}],3,t=>{t.s(["read",0,()=>t.r(2).value])}])})()`);
+      const { outDir, manifest } = await runOn(serveDirectory(root).url, { webcrack: false, crawlDepth: 0 });
+      expect(manifest.summary.errors).toBe(0);
+      expect(manifest.summary.degraded).toBe(0);
+      expect(manifest.coverage.status).toBe("complete");
+      expect(await brokenImports(outDir)).toEqual([]);
+      expect(await unresolvedModules(outDir)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test(
     "without maps, turbopack modules, pages router and lazy loaders are recovered",
     async () => {

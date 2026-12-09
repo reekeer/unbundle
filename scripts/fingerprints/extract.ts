@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
-import { COMPONENT_GROUP, COMPONENT_INDEX, exportNames, FILE_GROUPS, fileKey, FINGERPRINT_SCHEMA, FUNCTION_GROUPS, FUNCTION_INDEX, inlinedVariants, printModule, type LibraryFile } from "../../src/refine/fingerprint.ts";
+import { CLASS_GROUPS, CLASS_INDEX, COMPONENT_GROUP, COMPONENT_INDEX, exportNames, FILE_GROUPS, fileKey, FINGERPRINT_SCHEMA, FUNCTION_GROUPS, FUNCTION_INDEX, inlinedVariants, printModule, type LibraryFile } from "../../src/refine/fingerprint.ts";
 import { normalizeExports } from "../../src/refine/cleanup.ts";
 import { COMPONENT_PACKAGES, libraryComponents } from "./components.ts";
 import { ICON_PACKAGES, iconRules } from "./icons.ts";
@@ -8,7 +8,7 @@ import { inlineConstants } from "./constants.ts";
 import { listDir } from "./list.ts";
 
 const MAX_FILES_PER_PACKAGE = 300;
-const MAX_FILES: Record<string, number> = { next: 900, nuxt: 600 };
+const MAX_FILES: Record<string, number> = { next: 900, nuxt: 600, three: 2500, "framer-motion": 800, "motion-dom": 800, "@react-three/drei": 800 };
 export const FOLLOW = /^(@radix-ui\/|@floating-ui\/|@swc\/helpers|react-remove-scroll|react-remove-scroll-bar|react-style-singleton|aria-hidden|use-callback-ref|use-sidecar|get-nonce|detect-node-es|@firebase\/|@sentry\/(core|browser|react|utils)|@wagmi\/core|@tanstack\/(router-core|history|store)|@reduxjs\/|redux$|reselect|@vueuse\/(shared|core)|@internationalized\/|@emotion\/|@mui\/(system|utils|base|styled-engine)|@supabase\/|@apollo\/|@wry\/|use-sync-external-store|motion-dom|motion-utils|@react-spring\/|embla-carousel|@floating-ui\/|@shikijs\/|@telegram-apps\/|@clerk\/|@auth0\/auth0-spa-js|@dnd-kit\/|@tanstack\/table-core|@primevue\/|@vee-validate\/|@tanstack\/(vue-query|query-core))/;
 const CONDITIONS = ["browser", "import", "module", "default", "require"];
 
@@ -239,7 +239,36 @@ export function packages(modules: string): Entry[] {
     "@tanstack/react-table",
     "react-markdown",
     "three",
+    ...sourceFiles(modules, "three", ["src", "examples/jsm"]),
+    ...sourceFiles(modules, "framer-motion", ["dist/es"]),
+    ...sourceFiles(modules, "motion-dom", ["dist"]),
+    "@react-three/fiber",
+    "@react-three/drei",
+    "@react-three/rapier",
+    "@dimforge/rapier3d-compat",
+    "lenis",
+    "meshline",
+    "@monogrid/gainmap-js",
   ];
+}
+
+function sourceFiles(modules: string, name: string, dirs: string[]): Entry[] {
+  const root = join(modules, name);
+  const files: string[] = [];
+  const walk = (dir: string, rel: string) => {
+    if (!existsSync(dir) || files.length >= (MAX_FILES[name] ?? MAX_FILES_PER_PACKAGE)) return;
+    for (const entry of listDir(dir)) {
+      if (entry.startsWith(".")) continue;
+      const abs = join(dir, entry);
+      const next = rel ? `${rel}/${entry}` : entry;
+      if (statSync(abs).isDirectory()) {
+        if (/^(test|tests|__tests__|bench|docs)$/.test(entry)) continue;
+        walk(abs, next);
+      } else if (/\.[cm]?js$/.test(entry) && !/\.(test|spec|min)\./.test(entry)) files.push(next);
+    }
+  };
+  for (const dir of dirs) walk(join(root, dir), dir);
+  return files.map((file) => ({ spec: `${name}/${file.replace(/\.[cm]?js$/, "")}`, entry: file }));
 }
 
 function internalEntries(modules: string, name: string, dirs: string[]): Entry[] {
@@ -422,6 +451,7 @@ export function extractLibraries(modules: string, extra: Entry[] = []): Extracti
         const normalized = isCommonJs(production) ? normalizeExports(production) : production;
         const print = printModule(normalized);
         const names = exportNames(normalized);
+        const classes = (print.classes ?? []).filter((cls) => cls.name.length > 2).map((cls) => ({ ...cls, features: withoutBuildEnv(cls.features) }));
         found.push({
           package: name,
           version,
@@ -432,6 +462,7 @@ export function extractLibraries(modules: string, extra: Entry[] = []): Extracti
           exports: print.exports.map((fn) => ({ ...fn, features: withoutBuildEnv(fn.features) })),
           ...(names.length ? { names } : {}),
           locals: [...print.locals, ...inlinedVariants(print)].filter((l) => l.name.length > 2).map((fn) => ({ ...fn, features: withoutBuildEnv(fn.features) })),
+          ...(classes.length ? { classes } : {}),
         });
       } catch (err) {
         console.warn(`skip ${name}/${relative(dir, file)}: ${err instanceof Error ? err.message : String(err)}`);
@@ -479,6 +510,7 @@ export interface PackageRules {
   source: string;
   files: Record<string, Record<string, unknown>>;
   functions: Record<string, Record<string, unknown>>;
+  classes: Record<string, Record<string, unknown>>;
 }
 
 export function sourceName(pkg: string): string {
@@ -492,6 +524,7 @@ export function packageRules(files: LibraryFile[]): PackageRules[] {
   return [...byPackage].map(([pkg, list]) => {
     const fileRules: Record<string, Record<string, unknown>> = {};
     const functionRules: Record<string, Record<string, unknown>> = {};
+    const classRules: Record<string, Record<string, unknown>> = {};
     for (const file of list) {
       const key = fileKey(file);
       fileRules[key] = {
@@ -502,8 +535,11 @@ export function packageRules(files: LibraryFile[]): PackageRules[] {
       prints.forEach(([kind, fn], i) => {
         functionRules[`${key}#${i}:${fn.name}`] = { data: { name: fn.name, file: key, kind }, features: fn.features, links: fn.links ?? [] };
       });
+      for (const cls of file.classes ?? []) {
+        classRules[`${key}#class:${cls.name}`] = { data: { name: cls.name, file: key, ...(cls.methods ? { methods: cls.methods } : {}) }, features: cls.features };
+      }
     }
-    return { package: pkg, version: list[0]!.version, source: sourceName(pkg), files: fileRules, functions: functionRules };
+    return { package: pkg, version: list[0]!.version, source: sourceName(pkg), files: fileRules, functions: functionRules, classes: classRules };
   });
 }
 
@@ -519,6 +555,7 @@ export const FINGERPRINTS_BUILD = {
   groups: FILE_GROUPS,
   indexes: {
     [FUNCTION_INDEX]: { source: "functions", groups: FUNCTION_GROUPS },
+    [CLASS_INDEX]: { source: "classes", groups: CLASS_GROUPS },
     [COMPONENT_INDEX]: { source: "components", groups: { [COMPONENT_GROUP]: {} } },
   },
   metadata: { dataset: "unbundle library fingerprints", schema: FINGERPRINT_SCHEMA },

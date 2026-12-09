@@ -414,6 +414,7 @@ function initialStateName(init: t.Node | undefined): string {
 export function collectVotes(ast: t.File): Votes {
   const votes = new Votes();
   const setterBase = new Map<Binding, Binding>();
+  const meshProps = new Map<Binding, Set<string>>();
   const loopDepth: string[] = ["i", "j", "k"];
 
   const identifierBinding = (path: NodePath, node: t.Node | null | undefined): Binding | undefined =>
@@ -634,6 +635,11 @@ export function collectVotes(ast: t.File): Votes {
       for (const [pattern, name, weight] of MEMBER_HINTS) {
         if (pattern.test(prop)) votes.add(binding, name, weight);
       }
+      if (/^(position|rotation|scale|quaternion)$/.test(prop) && isMinified(binding.identifier.name)) {
+        let seen = meshProps.get(binding);
+        if (!seen) meshProps.set(binding, (seen = new Set()));
+        seen.add(prop);
+      }
     },
 
     ImportDeclaration(path) {
@@ -682,6 +688,7 @@ export function collectVotes(ast: t.File): Votes {
       }
     },
   });
+  for (const [binding, seen] of meshProps) if (seen.size >= 2) votes.add(binding, "mesh", 5);
 
   return votes;
 }
@@ -811,8 +818,7 @@ export function splitExports(ast: t.File): void {
     const stmt = body[i]!;
     if (t.isExportNamedDeclaration(stmt) && stmt.declaration && !stmt.source) {
       const decl = stmt.declaration;
-      const ids = t.isFunctionDeclaration(decl) || t.isClassDeclaration(decl) ? (decl.id ? [decl.id.name] : []) : t.isVariableDeclaration(decl) ? decl.declarations.flatMap((d) => (t.isIdentifier(d.id) ? [d.id.name] : [])) : [];
-      if (t.isVariableDeclaration(decl) && ids.length !== decl.declarations.length) continue;
+      const ids = t.isFunctionDeclaration(decl) || t.isClassDeclaration(decl) ? (decl.id ? [decl.id.name] : []) : t.isVariableDeclaration(decl) ? decl.declarations.flatMap((d) => Object.keys(t.getBindingIdentifiers(d.id))) : [];
       body.splice(i, 1, decl, ...ids.map((id) => t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(id), t.identifier(id))])));
       i += ids.length;
     } else if (t.isExportDefaultDeclaration(stmt) && (t.isFunctionDeclaration(stmt.declaration) || t.isClassDeclaration(stmt.declaration)) && stmt.declaration.id) {

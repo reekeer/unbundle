@@ -91,7 +91,9 @@ export function scanLoaders(file: string, code: string): LoaderScan {
     if (SCRIPT_URL.test(value)) urls.push({ value, file, line: node.loc?.start.line ?? 0 });
   };
 
+  try {
   traverse(ast, {
+    noScope: !!(ast as t.File & { errors?: unknown[] }).errors?.length,
     StringLiteral(path) {
       seen(path.node.value, path.node);
     },
@@ -147,6 +149,9 @@ export function scanLoaders(file: string, code: string): LoaderScan {
       }
     },
   });
+  } catch {
+    return { loaders, urls, backend };
+  }
   return { loaders, urls, backend };
 }
 

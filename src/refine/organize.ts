@@ -1339,6 +1339,21 @@ function plan(file: OutputFile, program: NodePath<t.Program>, ast: t.File, page:
     byName.set("create", factory);
     bare.set("create", "zustand");
   }
+  if (stringOwner) {
+    for (const u of units) {
+      if (libraryUnits.has(u) || evident.has(u) || rendersMarkup(u.statement)) continue;
+      const counts = new Map<string, number>();
+      t.traverseFast(u.statement, (n) => {
+        if (!t.isStringLiteral(n) || n.value.length < 8) return;
+        const owner = stringOwner(n.value);
+        if (!owner) return;
+        counts.set(owner, (counts.get(owner) ?? 0) + 1);
+      });
+      const ranked = [...counts].sort((a, b) => b[1] - a[1]);
+      const [best, second] = ranked;
+      if (best && best[1] >= 2 && (!second || best[1] > second[1])) libraryUnits.add(u);
+    }
+  }
   for (const u of libraryUnits) libraryNames.add(u.name);
   for (const u of libraryUnits) if (bareFunctions.has(u.name)) bare.set(u.name, bareFunctions.get(u.name)!);
   for (const u of units) {
@@ -1347,7 +1362,7 @@ function plan(file: OutputFile, program: NodePath<t.Program>, ast: t.File, page:
     evident.add(u);
   }
   if (mixed) propagate((u) => libraryUnits.has(u));
-  const classNames: Map<string, ClassName> = mixed || recognized.length < 3 ? nameClasses(program, units.filter((u) => t.isClassDeclaration(u.statement) && isMangled(u.name) && !libraryUnits.has(u)).map((u) => u.name), (n) => program.scope.hasBinding(n)) : new Map();
+  const classNames: Map<string, ClassName> = mixed || recognized.length < 3 ? nameClasses(program, units.filter((u) => t.isClassDeclaration(u.statement) && isMangled(u.name) && !libraryUnits.has(u) && !libraryFunctions.has(u.name)).map((u) => u.name), (n) => program.scope.hasBinding(n)) : new Map();
   const appConfig = autoImports ? appConfigUnit(program, byName) : null;
   const createdClass = (u: Unit): ClassName | null => {
     const fn = functionNode(u);
@@ -1421,7 +1436,9 @@ function plan(file: OutputFile, program: NodePath<t.Program>, ast: t.File, page:
   );
   const rootComponents = mountedComponents(program);
   const apiRole = (u: Unit): boolean => {
+    if (libraryUnits.has(u)) return false;
     const known = classNames.get(u.name) ?? createdClass(u);
+    if (known?.role === "api" && !hasApiPath(u.statement)) return false;
     if (known && known.role !== "other") return true;
     const name = derivedName(u);
     return !!name && /^(fetch|create|update|delete)[A-Z]/.test(name) && endpointName(u.statement) === name;

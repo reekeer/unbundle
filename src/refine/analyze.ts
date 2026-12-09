@@ -481,14 +481,18 @@ export function mangledRatio(code: string, path: string): { total: number; mangl
   }
   let total = 0;
   let mangled = 0;
-  traverse(ast, {
-    Scope(scope) {
-      for (const name of Object.keys(scope.scope.bindings)) {
-        total++;
-        if (name.length <= 2 && !KEEP_SHORT_NAMES.has(name)) mangled++;
-      }
-    },
-  });
+  try {
+    traverse(ast, {
+      Scope(scope) {
+        for (const name of Object.keys(scope.scope.bindings)) {
+          total++;
+          if (name.length <= 2 && !KEEP_SHORT_NAMES.has(name)) mangled++;
+        }
+      },
+    });
+  } catch {
+    return { total: 0, mangled: 0 };
+  }
   return { total, mangled };
 }
 
