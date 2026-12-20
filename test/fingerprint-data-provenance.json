@@ -1,0 +1,92 @@
+[
+  {
+    "package": "fuse.js",
+    "version": "7.5.0",
+    "tarball": "https://registry.npmjs.org/fuse.js/-/fuse.js-7.5.0.tgz",
+    "integrity": "sha512-sQtrEfA+ez/3G0cCZecF70oqpCRttCexYUG4mUrtWL49ULUzUyxokt5kyqwtKzj1270RaKih+hcP3qLcumccow==",
+    "license": "Apache-2.0",
+    "export": "default",
+    "artifacts": [
+      "dist/fuse.mjs"
+    ]
+  },
+  {
+    "package": "dexie",
+    "version": "4.4.7",
+    "tarball": "https://registry.npmjs.org/dexie/-/dexie-4.4.7.tgz",
+    "integrity": "sha512-wemFiCl3DTCnfzyqepUTX1ugbYbkTrw3aEZOG7YjAOUoEQB5g5PrEywPzk5JpbX/SxqQ9IvjUpxCDIEjoOWEfA==",
+    "license": "Apache-2.0",
+    "export": "liveQuery",
+    "artifacts": [
+      "dist/dexie.mjs",
+      "dist/dexie.js"
+    ]
+  },
+  {
+    "package": "idb",
+    "version": "8.0.4",
+    "tarball": "https://registry.npmjs.org/idb/-/idb-8.0.4.tgz",
+    "integrity": "sha512-jd0ITCrN+Zah4J7R/Z2jnR3W7A4BXDAjmo62MwWuSjxCiueUAf7X5rbodEdidWzeknwXHmLpdZkoiiCppNi30Q==",
+    "license": "ISC",
+    "export": "openDB",
+    "artifacts": [
+      "build/index.js"
+    ]
+  },
+  {
+    "package": "react-window",
+    "version": "2.5.7",
+    "tarball": "https://registry.npmjs.org/react-window/-/react-window-2.5.7.tgz",
+    "integrity": "sha512-9JY0Ia238K0m07oJeP+QigQ41UB52l4eyD01q12jNaBzHFe6NbkiqZNrv4ZrjVXb9pDCcB9bczIH5Pi5M2f1jw==",
+    "license": "MIT",
+    "export": "List",
+    "artifacts": [
+      "dist/react-window.js"
+    ]
+  },
+  {
+    "package": "react-virtuoso",
+    "version": "4.18.27",
+    "tarball": "https://registry.npmjs.org/react-virtuoso/-/react-virtuoso-4.18.27.tgz",
+    "integrity": "sha512-nrl48wODTsZH3OE9YVbKlgm2wjOP/sMArWAuM0xCEu2vfmJyNfC4847TUityf6qWqk1UcGcfygF0lcSQ33CaPA==",
+    "license": "MIT",
+    "export": "Virtuoso",
+    "artifacts": [
+      "dist/index.mjs"
+    ]
+  },
+  {
+    "package": "@tanstack/react-form",
+    "version": "1.33.6",
+    "tarball": "https://registry.npmjs.org/@tanstack/react-form/-/react-form-1.33.6.tgz",
+    "integrity": "sha512-4JRcQZ0uQrsvkVEd2uZ/d6xIb711Jj/+MQjBLCFpK29xvSIRzz1h6YrA+BsQ+ZjQZNYoOugp1idLmoWpelUSgQ==",
+    "license": "MIT",
+    "export": "useForm",
+    "artifacts": [
+      "dist/esm/useForm.js"
+    ]
+  },
+  {
+    "package": "@tanstack/form-core",
+    "version": "1.33.6",
+    "tarball": "https://registry.npmjs.org/@tanstack/form-core/-/form-core-1.33.6.tgz",
+    "integrity": "sha512-kyJN+qYVIxv4dXatQzKkay++NwEDkwS2hmZe80lRGxs4i+AbWKAucbKPndYgwSczbEoZms2VRqNeR+WnM4jucg==",
+    "license": "MIT",
+    "export": "FormApi",
+    "artifacts": [
+      "dist/esm/FormApi.js"
+    ]
+  },
+  {
+    "package": "react-select",
+    "version": "5.10.2",
+    "tarball": "https://registry.npmjs.org/react-select/-/react-select-5.10.2.tgz",
+    "integrity": "sha512-Z33nHdEFWq9tfnfVXaiM12rbJmk+QjFEztWLtmXqQhz6Al4UZZ9xc0wiatmGtUOCCnHN0WizL3tCMYRENX4rVQ==",
+    "license": "MIT",
+    "export": "createFilter",
+    "artifacts": [
+      "dist/react-select.esm.js",
+      "dist/Select-ef7c0426.esm.js"
+    ]
+  }
+]
