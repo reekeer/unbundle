@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { NodePath } from "@babel/traverse";
 import { parseProgram, print, t, traverse } from "../../src/unpack/ast.ts";
 
 type Value = number | string | boolean;
@@ -112,7 +111,7 @@ export function inlineConstants(code: string, file: string, root: string): strin
   if (!changed) return code;
   traverse(ast, {
     "BinaryExpression|UnaryExpression|LogicalExpression": {
-      exit(path: NodePath<t.BinaryExpression | t.UnaryExpression | t.LogicalExpression>) {
+      exit(path) {
         if (t.isUnaryExpression(path.node) && path.node.operator === "-" && t.isNumericLiteral(path.node.argument)) return;
         const result = path.evaluate();
         if (result.confident && primitive(result.value) && typeof result.value === "number") path.replaceWith(literal(result.value));
