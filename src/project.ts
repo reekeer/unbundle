@@ -12,11 +12,19 @@ export interface ProjectInfo {
   versions: ReadonlyMap<string, string>;
   /** Versions read from the capture, not versions of fingerprint exemplars. */
   runtimeVersions?: ReadonlyMap<string, string>;
+  svelteKitSource?: boolean;
   aliases?: ReadonlyMap<string, string>;
   html?: string;
   base?: string;
   viteEntry?: { path: string; url: string; baseUrl: string };
 }
+
+export const SVELTEKIT_BUILD_SCRIPTS = { dev: "vite dev", build: "vite build", preview: "vite preview" } as const;
+export const SVELTEKIT_BUILD_DEPENDENCIES = { "@sveltejs/adapter-static": "^3", "@sveltejs/kit": "^2", "@sveltejs/vite-plugin-svelte": "^6", svelte: "^5", vite: "^7" } as const;
+export const SVELTEKIT_BUILD_CONFIG = {
+  "svelte.config.js": 'import adapter from "@sveltejs/adapter-static";\n\nexport default { kit: { adapter: adapter() } };\n',
+  "vite.config.js": 'import { sveltekit } from "@sveltejs/kit/vite";\nimport { defineConfig } from "vite";\n\nexport default defineConfig({ plugins: [sveltekit()] });\n',
+} as const;
 
 function viteIndexHtml(html: string, entry: string, base: string, captured?: ProjectInfo["viteEntry"]): string {
   const root = parse(html, { comment: false, blockTextElements: { script: true, style: true, noscript: true, pre: true, textarea: true } });
@@ -282,6 +290,7 @@ function viteReactEntry(entry: OutputFile, files: OutputFile[]): void {
 
 export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[] {
   const nuxt = info.adapter === "nuxt";
+  const kit = info.adapter === "sveltekit" && info.svelteKitSource;
   const root = nuxt ? "app" : "src";
   if (nuxt) dropAutoImports(tree, root);
   const files = tree.all();
@@ -318,6 +327,7 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   for (const module of config?.modules ?? []) packages.add(module);
   if (packages.has("vue") && (nuxt || files.some((f) => /from\s*["']vue-router["']/.test(f.content)))) packages.add("vue-router");
   if (files.some((f) => f.kind === "style" && /tailwind\.css$/.test(f.path))) packages.add("tailwindcss");
+  if (kit) packages.clear(); // The mapped source graph was checked separately from the captured runtime.
   const version = (name: string) => {
     const observed = info.runtimeVersions?.get(name);
     if (observed) return observed;
@@ -327,7 +337,7 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
     return picked ? `^${picked}` : "*";
   };
   const dependencies = Object.fromEntries([...packages].sort().map((name) => [name, version(name)]));
-  const scripts = nuxt ? { dev: "nuxt dev", build: "nuxt build", generate: "nuxt generate", preview: "nuxt preview", postinstall: "nuxt prepare" } : info.adapter === "sveltekit" ? { dev: "vite dev", build: "vite build", preview: "vite preview" } : info.adapter === "astro" ? { dev: "astro dev", build: "astro build", preview: "astro preview" } : info.adapter === "next" ? { dev: "next dev", build: "next build", "serve:build": "next start" } : info.adapter === "react-router" ? { dev: "react-router dev", build: "react-router build" } : info.adapter === "vite" || info.adapter === "nuxt" ? { dev: "vite", build: "vite build", preview: "vite preview" } : null;
+  const scripts = nuxt ? { dev: "nuxt dev", build: "nuxt build", generate: "nuxt generate", preview: "nuxt preview", postinstall: "nuxt prepare" } : kit ? SVELTEKIT_BUILD_SCRIPTS : info.adapter === "astro" ? { dev: "astro dev", build: "astro build", preview: "astro preview" } : info.adapter === "next" ? { dev: "next dev", build: "next build", "serve:build": "next start" } : info.adapter === "react-router" ? { dev: "react-router dev", build: "react-router build" } : info.adapter === "vite" || info.adapter === "nuxt" ? { dev: "vite", build: "vite build", preview: "vite preview" } : null;
   const written: string[] = [];
   const add = (path: string, content: string) => {
     tree.add({ path, content, kind: "data", renamable: false });
@@ -335,6 +345,11 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   };
 
   const devDependencies: Record<string, string> = {};
+  if (kit) {
+    // Compatible scaffold stack, not a claim about the original lockfile.
+    Object.assign(devDependencies, SVELTEKIT_BUILD_DEPENDENCIES);
+    for (const [path, content] of Object.entries(SVELTEKIT_BUILD_CONFIG)) add(path, content);
+  }
   if (info.adapter === "vite") {
     const react = packages.has("react") || files.some((f) => /\.[jt]sx$/.test(f.path) && f.path.startsWith(`${root}/`));
     const tailwind = files.some((f) => f.kind === "style" && /tailwind\.css$/.test(f.path));
@@ -391,7 +406,8 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
     paths,
   };
   if (info.typescript) compilerOptions.strict = false;
-  add(info.typescript ? "tsconfig.json" : "jsconfig.json", json({
+  if (kit) add("jsconfig.json", json({ extends: "./.svelte-kit/tsconfig.json" }));
+  else add(info.typescript ? "tsconfig.json" : "jsconfig.json", json({
     compilerOptions,
     include: [`${root}/**/*`, "vendor/**/*"],
     exclude: [".chunks", "html", "node_modules"],

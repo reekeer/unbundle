@@ -200,6 +200,7 @@ export interface Preview {
 
 export type SourceReadiness = { buildVerification: "not-run" } & (
   | { status: "source-preview-configured"; entry: string }
+  | { status: "source-build-configured"; framework: "sveltekit"; routes: string[] }
   | { status: "source-exported" }
   | { status: "snapshot-only" }
 );

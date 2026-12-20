@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { OutputTree } from "../src/output.ts";
 import { describeReadiness, projectReadiness } from "../src/project-readiness.ts";
 import { writeProjectFiles } from "../src/project.ts";
+import { writeSvelteKitSources } from "../src/refine/sveltekit-source.ts";
 import type { OutputFile } from "../src/types.ts";
 
 const file = (path: string, content: string, kind: OutputFile["kind"] = "module"): OutputFile => ({ path, content, kind, renamable: false });
@@ -56,4 +57,37 @@ test("the real project writer supplies both evidence files for the reported Vite
   expect(projectReadiness(tree.all(), "vite")).toEqual({
     status: "source-preview-configured", entry: "src/main.ts", buildVerification: "not-run",
   });
+});
+
+test("a SvelteKit build needs the proven route plan and its real emitted scaffold", () => {
+  const tree = new OutputTree();
+  const routes = ["/", "/about"];
+  writeSvelteKitSources(tree, {
+    routes,
+    files: [
+      ["src/routes/+layout.js", "export const prerender = true;"],
+      ["src/routes/+page.svelte", "<h1>Home</h1>"],
+      ["src/routes/about/+page.svelte", "<h1>About</h1>"],
+    ].map(([path, content]) => ({ path: path!, content: content!, previous: new Set<string>() })),
+  });
+  writeProjectFiles(tree, { host: "fixture.test", adapter: "sveltekit", svelteKitSource: true, typescript: false, versions: new Map() });
+  tree.add(launcher);
+  const files = tree.all();
+  const result = projectReadiness(files, "static", routes);
+  expect(result).toEqual({ status: "source-build-configured", framework: "sveltekit", routes, buildVerification: "not-run" });
+  expect(describeReadiness(result)).toBe("SvelteKit source build configured (npm run build); npm start serves snapshot; build not run");
+
+  const unconfigured = { status: "source-exported", buildVerification: "not-run" } as const;
+  expect(projectReadiness(files, "static")).toEqual(unconfigured); // Even a plausible marker cannot replace the verified plan.
+  const replace = (path: string, value: string) => files.map((item) => item.path === path ? { ...item, content: value } : item);
+  const marker = ".unbundle/sveltekit-source.json";
+  const fakeRoutes = JSON.parse(files.find((item) => item.path === marker)!.content);
+  fakeRoutes.routes = ["/", "/forged"];
+  for (const corrupt of [
+    files.filter((item) => item.path !== marker),
+    files.filter((item) => item.path !== "src/routes/about/+page.svelte"),
+    replace(marker, JSON.stringify(fakeRoutes)),
+    replace("vite.config.js", "export default {};"),
+    replace("package.json", pkg.content),
+  ]) expect(projectReadiness(corrupt, "static", routes)).toEqual(unconfigured);
 });

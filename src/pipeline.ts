@@ -24,6 +24,7 @@ import { formatContent, parserFor } from "./refine/format.ts";
 import { mergeStyles } from "./refine/styles.ts";
 import { lazyViteStyles } from "./refine/vite-styles.ts";
 import { reactRuntimeVersions } from "./refine/runtime-versions.ts";
+import { planSvelteKitSources, writeSvelteKitSources } from "./refine/sveltekit-source.ts";
 import { organizeModules } from "./refine/organize.ts";
 import { splitEntry } from "./refine/entry.ts";
 import { astroProject, isImported, pruneOrphans } from "./refine/astro.ts";
@@ -217,7 +218,8 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const viteModule = viteRef && modules.find((mod) => mod.chunkUrl === viteRef.url && mod.id === chunkStem(viteRef.url) && mod.group === "app" && mod.localPath?.startsWith("src/"));
   const viteEntry = viteRef && viteModule?.localPath ? { path: viteModule.localPath, url: viteRef.url, baseUrl: start.baseUrl.href } : undefined;
   const projectBase = scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/`;
-  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, runtimeVersions, html: start.html, base: projectBase, viteEntry }), []);
+  const kitSources = adapter.name === "sveltekit" ? safe(ctx, "SvelteKit source", () => planSvelteKitSources(tree, pages, assets, maps, unpacked.sources), null) : null;
+  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, runtimeVersions, html: start.html, base: projectBase, viteEntry, svelteKitSource: !!kitSources }), []);
   if (detection.adapter === "vite" && tree.all().some((f) => f.path === "index.html")) for (const file of tree.all()) if (/^src\/_chunks\/scripts\/inline\//.test(file.path)) tree.remove(file.path);
 
   safe(ctx, "exports", () => dedupeExports(tree), 0);
@@ -248,6 +250,10 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
     }
   }
   const files = [...entries, ...unpacked.entries].sort((a, b) => a.url.localeCompare(b.url));
+  if (kitSources) {
+    relocateManifest(writeSvelteKitSources(tree, kitSources), modules, missing, files, unpacked.sources);
+    log.success("static SvelteKit source scaffold written; npm run dev/build available after install; build not run");
+  }
   const preview = await writePreview(tree, pages, assets, files, detection.adapter, projectBase, modules);
   log.start("8/9 format");
   await formatAll(ctx, tree);
@@ -305,7 +311,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
     coverage,
     recovery,
     preview,
-    sourceReadiness: projectReadiness(tree.all(), preview.mode),
+    sourceReadiness: projectReadiness(tree.all(), preview.mode, kitSources?.routes),
     ...(options.learn ? { learnedPackages } : {}),
     findings,
     errors: ctx.report.errors,

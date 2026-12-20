@@ -136,7 +136,8 @@ The output opens in VS Code as a project: relative imports resolve, library code
   and failed resources;
 - `recovery`: syntax, local import and export problems, and unsupported Angular template instructions;
 - `sourceReadiness`: `source-preview-configured` names the recovered Vite entry used by the local launcher;
-  `source-exported` means code was written but no source preview is configured;
+  `source-build-configured` names the verified static SvelteKit routes and indicates that `npm run build` is configured (`npm start` still serves the snapshot);
+  `source-exported` means code was written but no source preview or build configuration was verified;
   `snapshot-only` means no recovered project source files were found. Recovery does not run a build:
   `buildVerification` is `not-run` even when a preview is configured;
 - `bundler.formats`: formats actually unpacked, alongside `bundler.framework` and its
