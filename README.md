@@ -203,6 +203,25 @@ without executing package code, and uses confirmed matches in the same run.
 The local cache can be overridden with `UNBUNDLE_LEARN_CACHE`. Use
 `UNBUNDLE_FINGERPRINTS=/path/to/fingerprints.sigdb` to load a compatible database.
 
+To extend a local fingerprint database without a full rebuild or a network request,
+extract rules from vetted, unpacked npm package archives, then write a separate database:
+
+```bash
+bun scripts/fingerprints/extract.ts --modules ./vetted/node_modules --out ./rules.json
+bun run fingerprints:incremental --base ./fingerprints.sigdb --rules ./rules.json --out ./fingerprints-local.sigdb
+UNBUNDLE_FINGERPRINTS=./fingerprints-local.sigdb bun run unbundle <url>
+```
+
+The incremental command supports the current Unbundle database schema with its four
+exact-list indexes. It appends **new package names only**; replacing versions or adding
+component/icon rules requires a full rebuild. It verifies all prior rule IDs, group settings
+and matches before writing, and never overwrites an existing file.
+
+The verified Virtual and Flow additions used npm releases `@tanstack/virtual-core@3.22.2`,
+`@tanstack/react-virtual@3.15.4`, `@tanstack/vue-virtual@3.14.4`, `@xyflow/react@13.1.0`
+and `@xyflow/system@1.0.2`. To reproduce that batch, use the unextended database from
+commit `9cb82ab` and extract those five exact packages with the same commit's extractor.
+
 ### Icons
 
 Icon definitions become imports of their library: lucide (react, vue, svelte), tabler,

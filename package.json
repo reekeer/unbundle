@@ -36,6 +36,7 @@
     "test": "bun scripts/test.ts",
     "check": "bun run typecheck && bun run test",
     "fingerprints": "bun scripts/fingerprints/build.ts",
+    "fingerprints:incremental": "bun scripts/fingerprints/incremental.ts",
     "corpus": "bun scripts/corpus/build.ts",
     "test:corpus": "UNBUNDLE_CORPUS=1 bun scripts/test.ts test/corpus.test.ts",
     "test:unit": "bun scripts/test.ts test/unit.test.ts",
