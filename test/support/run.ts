@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { createLogger } from "../../src/log.ts";
 import { run, type RunResult } from "../../src/pipeline.ts";
-import { parseProgram, t } from "../../src/unpack/ast.ts";
+import { parseForFile, t } from "../../src/unpack/ast.ts";
 import type { Manifest, Options } from "../../src/types.ts";
 
 const created: string[] = [];
@@ -63,7 +63,7 @@ function exportedNames(path: string, content: string): Set<string> | null {
   if (path.endsWith(".vue")) return new Set(["default"]);
   if (/module\.exports\s*=|\bexports\.\w+\s*=/.test(content)) return null;
   const names = new Set<string>();
-  for (const stmt of parseProgram(content).program.body) {
+  for (const stmt of parseForFile(path, content).program.body) {
     if (t.isExportAllDeclaration(stmt)) return null;
     if (t.isExportDefaultDeclaration(stmt)) names.add("default");
     if (!t.isExportNamedDeclaration(stmt)) continue;
@@ -81,7 +81,7 @@ export async function brokenImports(outDir: string): Promise<string[]> {
   const exported = new Map<string, Set<string> | null>();
   const broken: string[] = [];
   for (const [path, content] of files) {
-    const ast = parseProgram(scriptOf(path, content));
+    const ast = parseForFile(path, scriptOf(path, content));
     for (const error of (ast as { errors?: Array<{ message: string }> }).errors ?? []) broken.push(`${path}: ${error.message}`);
     const srcDir = [...files.keys()].some((p) => p.startsWith("app/")) ? "app" : "src";
     const check = (specifier: string, names: string[]) => {
