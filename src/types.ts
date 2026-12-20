@@ -195,6 +195,7 @@ export interface Preview {
   spa: boolean;
   routes: Array<[url: string, path: string, contentType: string]>;
   replay?: string[];
+  publicMedia?: string[];
 }
 
 export type SourceReadiness = { buildVerification: "not-run" } & (

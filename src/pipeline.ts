@@ -213,7 +213,8 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const viteRef = viteRefs.length === 1 ? viteRefs[0] : undefined;
   const viteModule = viteRef && modules.find((mod) => mod.chunkUrl === viteRef.url && mod.id === chunkStem(viteRef.url) && mod.group === "app" && mod.localPath?.startsWith("src/"));
   const viteEntry = viteRef && viteModule?.localPath ? { path: viteModule.localPath, url: viteRef.url, baseUrl: start.baseUrl.href } : undefined;
-  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, html: start.html, base: scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/`, viteEntry }), []);
+  const projectBase = scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/`;
+  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, html: start.html, base: projectBase, viteEntry }), []);
   if (detection.adapter === "vite" && tree.all().some((f) => f.path === "index.html")) for (const file of tree.all()) if (/^src\/_chunks\/scripts\/inline\//.test(file.path)) tree.remove(file.path);
 
   safe(ctx, "exports", () => dedupeExports(tree), 0);
@@ -244,7 +245,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
     }
   }
   const files = [...entries, ...unpacked.entries].sort((a, b) => a.url.localeCompare(b.url));
-  const preview = await writePreview(tree, pages, assets, files, detection.adapter);
+  const preview = await writePreview(tree, pages, assets, files, detection.adapter, projectBase);
   log.start("8/9 format");
   await formatAll(ctx, tree);
   // Keep archived originals out of layout, rewrites, formatting and project discovery.
@@ -686,7 +687,7 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
     try {
       const raw = tree.add({ path: layout.raw(url), content: asset.body, kind: "raw", renamable: false, ...(asset.bytes ? { bytes: asset.bytes } : {}) });
       if (asset.ref.type === "media") {
-        const file = tree.add({ path: layout.media(url), content: "", bytes: asset.bytes, kind: "media", renamable: false, noFormat: true });
+        const file = tree.add({ path: layout.media(url), content: asset.body, bytes: asset.bytes, kind: "media", renamable: false, noFormat: true });
         out.entries.push({ ...base, localPath: file.path, status: "ok", via: "copy" });
         continue;
       }
