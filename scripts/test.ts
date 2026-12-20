@@ -1,5 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
-import { availableParallelism, homedir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -54,14 +54,20 @@ function install(): void {
   writeFileSync(stamp, deps);
 }
 
+const e2eOnly = process.argv.includes("--e2e");
+const args = process.argv.slice(2).filter((arg) => arg !== "--e2e");
+const workerOptions = args.filter((arg) => arg === "--parallel" || arg.startsWith("--parallel="));
+if (workerOptions.length > 1 || workerOptions.some((arg) => !/^--parallel=[1-9]\d*$/.test(arg))) {
+  console.error("Pass --parallel=N once with a positive worker count.");
+  process.exit(1);
+}
+if (!workerOptions.length) args.unshift("--parallel=1");
+
 const started = performance.now();
 mkdirSync(LOCAL, { recursive: true });
 const copied = mirror();
 install();
-const e2eOnly = process.argv.includes("--e2e");
-const args = process.argv.slice(2).filter((arg) => arg !== "--e2e");
 const files = args.some((arg) => !arg.startsWith("-")) ? [] : readdirSync(join(LOCAL, "test")).filter((file) => file.endsWith(".test.ts") && (e2eOnly ? file.startsWith("e2e-") : file !== "corpus.test.ts" || !!process.env.UNBUNDLE_CORPUS)).map((file) => `test/${file}`);
 console.log(`tests run from ${LOCAL} (${copied} file(s) synced in ${Math.round(performance.now() - started)} ms)`);
-const workers = Math.max(1, Math.min(files.length || 8, availableParallelism()));
-const result = Bun.spawnSync(["bun", "test", `--parallel=${workers}`, ...args, ...files], { cwd: LOCAL, stdout: "inherit", stderr: "inherit", env: { ...process.env, UNBUNDLE_SOURCE_ROOT: ROOT } });
+const result = Bun.spawnSync(["bun", "test", ...args, ...files], { cwd: LOCAL, stdout: "inherit", stderr: "inherit", env: { ...process.env, UNBUNDLE_SOURCE_ROOT: ROOT } });
 process.exit(result.exitCode ?? 1);

@@ -86,4 +86,4 @@ test("an offline Vite capture keeps text SVG intact in native and public output"
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 30_000);

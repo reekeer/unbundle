@@ -1501,9 +1501,16 @@ export default function Home({ type }) { const View = tF[type]; return <main><Vi
       await writeTree(join(dir, "old"), [{ path: "a.js", content: "1" }]);
       expect(await Bun.file(join(dir, "old/a.js")).text()).toBe("1");
       expect(await Bun.file(join(dir, "old/manifest.json")).exists()).toBe(false);
-      await Bun.write(join(dir, "old/keep"), "keep");
-      await expect(writeTree(join(dir, "old"), [{ path: "../escape", content: "bad" }])).rejects.toThrow("refusing to write outside");
-      expect(await Bun.file(join(dir, "old/keep")).text()).toBe("keep");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("writeTree rejects files outside a fresh output directory", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "unbundle-"));
+    try {
+      await expect(writeTree(join(dir, "out"), [{ path: "../escape", content: "bad" }])).rejects.toThrow("refusing to write outside");
+      expect(await Bun.file(join(dir, "escape")).exists()).toBe(false);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

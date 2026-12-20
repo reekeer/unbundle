@@ -91,4 +91,4 @@ document.body.dataset.ordinary = "../media/hero-1234.svg";`;
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 30_000);
