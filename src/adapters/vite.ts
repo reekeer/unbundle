@@ -23,13 +23,17 @@ export function preloadDeps(asset: Asset): AssetRef[] {
   } catch {
     return [];
   }
-  if (!Array.isArray(files)) return [];
+  if (!Array.isArray(files) || !files.every((file): file is string => typeof file === "string")) return [];
   const own = new URL(asset.finalUrl);
   const at = own.pathname.lastIndexOf("/assets/");
   const base = new URL(at >= 0 ? own.pathname.slice(0, at + 1) : "/", own);
-  return files
-    .filter((f): f is string => typeof f === "string")
-    .map((file) => ({ url: new URL(file, /^\.\.?\//.test(file) ? own : base).href, type: file.endsWith(".css") ? ("style" as const) : ("module" as const), initiator: `vite preload deps in ${asset.ref.url}` }));
+  const refs: AssetRef[] = [];
+  for (const file of files) {
+    const url = URL.parse(file, /^\.\.?\//.test(file) ? own : base);
+    if (!url || !/^https?:$/.test(url.protocol)) return [];
+    refs.push({ url: url.href, type: file.endsWith(".css") ? "style" : "module", initiator: `vite preload deps in ${asset.ref.url}` });
+  }
+  return refs;
 }
 
 function assetEvidence(assets: readonly Asset[]): Detection {

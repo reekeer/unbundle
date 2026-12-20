@@ -22,6 +22,7 @@ import { splitHoisted, type HoistedLabel } from "./unpack/hoisted.ts";
 import { deminifyCode } from "./refine/deminify.ts";
 import { formatContent, parserFor } from "./refine/format.ts";
 import { mergeStyles } from "./refine/styles.ts";
+import { lazyViteStyles } from "./refine/vite-styles.ts";
 import { organizeModules } from "./refine/organize.ts";
 import { splitEntry } from "./refine/entry.ts";
 import { astroProject, isImported, pruneOrphans } from "./refine/astro.ts";
@@ -136,7 +137,9 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   }
   const checkedPackages = new Set([...learnedPackages.map(({ package: name }) => name), ...versionHints.keys()]);
   const { modules, missing, libraryFunctions, libraryPackages, libraryNamespaces, pageFiles, routeFiles } = placeModules(ctx, adapter, pages, assets, unpacked, layout, tree, fingerprints, availableExports, checkedPackages);
-  const styles = writeStyles(ctx, unpacked, layout, tree);
+  const lazyStyles = adapter.name === "vite" && unpacked.styles.length
+    ? safe(ctx, "Vite lazy styles", () => lazyViteStyles(pages, assets), new Map<string, string[]>()) : new Map<string, string[]>();
+  const styles = writeStyles(ctx, unpacked, layout, tree, lazyStyles, modules);
   confirmReadableFunctions(tree, modules, libraryFunctions, fingerprints);
   const present = new Set([...libraryPackages, ...modules.flatMap((m) => (m.identifiedAs ? [m.identifiedAs.package] : []))]);
   const bareFunctions = new Map([...libraryFunctions].filter(([name, pkg]) => pkg && name.length > 2 && (present.has(pkg) || pkg.startsWith("@vue/")) && availableExports(pkg).has(name)).map(([name, pkg]) => [name, pkg.startsWith("@vue/") ? "vue" : pkg] as const));
@@ -751,25 +754,46 @@ function describeDiagnostics(d: NonNullable<ReturnType<BundlerAdapter["parseChun
   return [...d.notes, ...skipped, ...more];
 }
 
-function writeStyles(ctx: Run, unpacked: Unpacked, layout: Layout, tree: OutputTree): StylesOutput {
+function writeStyles(ctx: Run, unpacked: Unpacked, layout: Layout, tree: OutputTree, lazy: ReadonlyMap<string, string[]>, modules: Manifest["modules"]): StylesOutput {
   const sources = new Set(unpacked.styles.flatMap((s) => [s.url, s.finalUrl]));
   if (!unpacked.styles.length) return { app: null, tailwind: null, sources };
   const media = new Map(unpacked.entries.filter((e) => e.type === "media" && e.localPath).map((e) => [e.url, e.localPath!]));
-  const merged = mergeStyles(unpacked.styles.map((s) => ({ url: s.url, css: rewriteStyleUrls(s.css, s.finalUrl, (url) => {
+  const rewrite = (s: Unpacked["styles"][number], target: string) => rewriteStyleUrls(s.css, s.finalUrl, (url) => {
     const path = media.get(url.href);
-    return path ? relativeImport(layout.stylesheet("app.css"), path) : null;
-  }) })));
+    return path ? relativeImport(target, path) : null;
+  });
+  const deferred = new Map<string, string>();
+  const byUrl = new Map(unpacked.styles.map((style) => [style.url, style]));
+  const byPath = new Map(tree.all().map((file) => [file.path, file]));
+  for (const [chunk, urls] of lazy) {
+    const matches = modules.filter((mod) => mod.chunkUrl === chunk && mod.id === chunkStem(chunk) && mod.group === "app" && mod.localPath);
+    const target = matches.length === 1 ? byPath.get(matches[0]!.localPath!) : null;
+    if (!target || target.kind !== "module" || urls.some((url) => !byUrl.has(url))) continue;
+    const imports: string[] = [];
+    for (const url of urls) {
+      // Keep these out of the flat stylesheet directory that the Vite entry imports.
+      const path = posix.join(DIRS.css, "lazy", layout.style(url).slice(DIRS.css.length + 1));
+      const content = rewrite(byUrl.get(url)!, path).replace(/\/\*[#@]\s*sourceMappingURL=[^*\s]+\s*\*\/\s*$/, "");
+      const file = tree.add({ path, content, kind: "style", renamable: false });
+      deferred.set(url, file.path);
+      imports.push(`import ${JSON.stringify(relativeImport(target.path, file.path))};`);
+    }
+    target.content = `${imports.join("\n")}\n${target.content}`;
+  }
+  const initial = unpacked.styles.filter((s) => !deferred.has(s.url));
+  const merged = mergeStyles(initial.map((s) => ({ url: s.url, css: rewrite(s, layout.stylesheet("app.css")) })));
   let tailwind: StylesOutput["tailwind"] = null;
   if (merged.tailwind) {
     const file = tree.add({ path: layout.stylesheet("tailwind.css"), content: merged.tailwind.css + "\n", kind: "style", renamable: false, noFormat: true });
     tailwind = { path: file.path, version: merged.tailwind.version, rules: merged.tailwind.rules, bytes: merged.tailwind.css.length };
   }
   let app: string | null = null;
-  if (merged.app.rules || !merged.tailwind) {
+  if (initial.length && (merged.app.rules || !merged.tailwind)) {
     app = tree.add({ path: layout.stylesheet("app.css"), content: merged.app.css + "\n", kind: "style", renamable: false }).path;
   }
-  for (const entry of unpacked.entries) if (entry.type === "style" && entry.status === "ok") entry.localPath = app ?? tailwind?.path ?? entry.localPath;
-  ctx.log.debug(`${count(merged.sources.length, "stylesheet")} merged into ${[app, tailwind?.path].filter(Boolean).join(" and ")}`);
+  for (const entry of unpacked.entries) if (entry.type === "style" && entry.status === "ok") entry.localPath = deferred.get(entry.url) ?? app ?? tailwind?.path ?? entry.localPath;
+  if (initial.length) ctx.log.debug(`${count(merged.sources.length, "stylesheet")} merged into ${[app, tailwind?.path].filter(Boolean).join(" and ")}`);
+  if (deferred.size) ctx.log.debug(`${count(deferred.size, "stylesheet")} kept with lazy Vite chunks`);
   return { app, tailwind, sources };
 }
 
