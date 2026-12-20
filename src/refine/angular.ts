@@ -1,3 +1,4 @@
+import generate from "@babel/generator";
 import type { NodePath } from "@babel/traverse";
 import { literalKey, parseProgram, print, t, traverse } from "../unpack/ast.ts";
 
@@ -527,9 +528,47 @@ export function stringArray(value: t.Node | null | undefined): string[] | undefi
   }
 }
 
+type AngularCoreSymbol = "Component" | "Pipe" | "Injectable" | "ViewEncapsulation";
+
+function coreSymbols(ast: t.File) {
+  const occupied = new Set<string>();
+  t.traverseFast(ast.program, (node) => {
+    if (t.isIdentifier(node)) occupied.add(node.name);
+  });
+  const core = ast.program.body.filter((stmt): stmt is t.ImportDeclaration => t.isImportDeclaration(stmt) && stmt.source.value === "@angular/core" && stmt.importKind !== "type");
+  const names = new Map<string, string>();
+  const pending: t.ImportSpecifier[] = [];
+  for (const decl of core) for (const spec of decl.specifiers) {
+    if (t.isImportSpecifier(spec) && spec.importKind !== "type") names.set(literalKey(spec.imported)!, spec.local.name);
+  }
+  return {
+    use(symbol: AngularCoreSymbol): t.Identifier {
+      const existing = names.get(symbol);
+      if (existing) return t.identifier(existing);
+      let local: string = symbol;
+      if (occupied.has(local)) {
+        local = `Angular${symbol}`;
+        for (let suffix = 2; occupied.has(local); suffix++) local = `Angular${symbol}${suffix}`;
+      }
+      occupied.add(local);
+      names.set(symbol, local);
+      pending.push(t.importSpecifier(t.identifier(local), t.identifier(symbol)));
+      return t.identifier(local);
+    },
+    flush(): void {
+      if (!pending.length) return;
+      pending.sort((a, b) => literalKey(a.imported)!.localeCompare(literalKey(b.imported)!));
+      const named = core.find((decl) => !decl.specifiers.some((spec) => t.isImportNamespaceSpecifier(spec)));
+      if (named) named.specifiers.push(...pending);
+      else ast.program.body.splice(core[0] ? ast.program.body.indexOf(core[0]) + 1 : 0, 0, t.importDeclaration(pending, t.stringLiteral("@angular/core")));
+    },
+  };
+}
+
 export function angularSourceCode(code: string, instructions: ReadonlyMap<string, string> = new Map(), report?: (message: string) => void, importedSelectors?: (name: string) => readonly string[] | undefined): string | null {
   if (!/static\s+ɵ(cmp|pipe|prov|dir)\b/.test(code)) return null;
   const ast = parseProgram(code);
+  const imports = coreSymbols(ast);
   const aliases = new Map(instructions);
   for (const stmt of ast.program.body) {
     if (!t.isImportDeclaration(stmt) || stmt.source.value !== "@angular/core") continue;
@@ -550,7 +589,6 @@ export function angularSourceCode(code: string, instructions: ReadonlyMap<string
     }
   }
   let changed = false;
-  const decorators = new Set<string>();
   const body = ast.program.body;
   for (let i = 0; i < body.length; i++) {
     const stmt = body[i]!;
@@ -568,7 +606,7 @@ export function angularSourceCode(code: string, instructions: ReadonlyMap<string
     }
     let decorator: t.Decorator | null = null;
     try {
-      decorator = decoratorFor(statics, functions, aliases, (name) => selectors.get(name) ?? importedSelectors?.(name));
+      decorator = decoratorFor(statics, functions, aliases, (name) => selectors.get(name) ?? importedSelectors?.(name), imports.use);
     } catch (err) {
       if (err instanceof Unsupported) {
         if (statics.has("ɵcmp")) report?.(`${name}: ${err.message}`);
@@ -577,7 +615,6 @@ export function angularSourceCode(code: string, instructions: ReadonlyMap<string
       throw err;
     }
     if (!decorator) continue;
-    decorators.add(((decorator.expression as t.CallExpression).callee as t.Identifier).name);
     const self = t.isClassExpression(cls) && cls.id ? cls.id.name : null;
     const members = cls.body.body.filter((m) => !(t.isClassProperty(m) && m.static && t.isIdentifier(m.key) && /^ɵ/.test(m.key.name)));
     const declaration = t.classDeclaration(t.identifier(name), cls.superClass ?? null, t.classBody(members));
@@ -593,19 +630,12 @@ export function angularSourceCode(code: string, instructions: ReadonlyMap<string
     changed = true;
   }
   if (!changed) return null;
+  imports.flush();
   removeUnused(ast);
-  t.traverseFast(ast.program, (n) => {
-    if (t.isMemberExpression(n) && t.isIdentifier(n.object, { name: "ViewEncapsulation" })) decorators.add("ViewEncapsulation");
-  });
-  const imports = [...decorators].sort();
-  const core = ast.program.body.find((s): s is t.ImportDeclaration => t.isImportDeclaration(s) && s.source.value === "@angular/core");
-  if (core) {
-    for (const name of imports) if (!core.specifiers.some((s) => s.local.name === name)) core.specifiers.push(t.importSpecifier(t.identifier(name), t.identifier(name)));
-  } else ast.program.body.unshift(t.importDeclaration(imports.map((n) => t.importSpecifier(t.identifier(n), t.identifier(n))), t.stringLiteral("@angular/core")));
-  return print(ast).replace(/export (@(?:Component|Pipe|Injectable|Directive)\([\s\S]*?\n\}\)\n)(class )/g, "$1export $2");
+  return generate(ast, { comments: true, jsescOption: { minimal: true }, decoratorsBeforeExport: true }).code;
 }
 
-function decoratorFor(statics: Map<string, t.ObjectExpression>, functions: Map<string, t.Function>, aliases: ReadonlyMap<string, string>, resolveSelectors: (name: string) => readonly string[] | undefined): t.Decorator | null {
+function decoratorFor(statics: Map<string, t.ObjectExpression>, functions: Map<string, t.Function>, aliases: ReadonlyMap<string, string>, resolveSelectors: (name: string) => readonly string[] | undefined, core: (symbol: AngularCoreSymbol) => t.Identifier): t.Decorator | null {
   const cmp = statics.get("ɵcmp");
   if (cmp) {
     const selectors = option(cmp, "selectors");
@@ -629,14 +659,14 @@ function decoratorFor(statics: Map<string, t.ObjectExpression>, functions: Map<s
     const text = `\n${lines.join("\n")}\n  `;
     properties.push(t.objectProperty(t.identifier("template"), t.templateLiteral([t.templateElement({ raw: text.replace(/`/g, "\\`").replace(/\$\{/g, "\\${"), cooked: text })], [])));
     const encapsulation = option(cmp, "encapsulation");
-    if (t.isNumericLiteral(encapsulation) && encapsulation.value === 2) properties.push(t.objectProperty(t.identifier("encapsulation"), t.memberExpression(t.identifier("ViewEncapsulation"), t.identifier("None"))));
+    if (t.isNumericLiteral(encapsulation) && encapsulation.value === 2) properties.push(t.objectProperty(t.identifier("encapsulation"), t.memberExpression(core("ViewEncapsulation"), t.identifier("None"))));
     const styles = option(cmp, "styles");
     if (styles) {
       if (!t.isArrayExpression(styles) || !styles.elements.every((value) => t.isStringLiteral(value))) unsupported("computed component styles");
       const restored = styles.elements.map((value) => t.stringLiteral((value as t.StringLiteral).value.replaceAll("[_nghost-%COMP%]", ":host").replaceAll("[_ngcontent-%COMP%]", "")));
       properties.push(t.objectProperty(t.identifier("styles"), t.arrayExpression(restored)));
     }
-    return t.decorator(t.callExpression(t.identifier("Component"), [t.objectExpression(properties)]));
+    return t.decorator(t.callExpression(core("Component"), [t.objectExpression(properties)]));
   }
   const pipe = statics.get("ɵpipe");
   if (pipe) {
@@ -645,13 +675,13 @@ function decoratorFor(statics: Map<string, t.ObjectExpression>, functions: Map<s
     const properties = [t.objectProperty(t.identifier("name"), t.stringLiteral(name.value))];
     const pure = option(pipe, "pure");
     if (t.isBooleanLiteral(pure) && !pure.value) properties.push(t.objectProperty(t.identifier("pure"), t.booleanLiteral(false)));
-    return t.decorator(t.callExpression(t.identifier("Pipe"), [t.objectExpression(properties)]));
+    return t.decorator(t.callExpression(core("Pipe"), [t.objectExpression(properties)]));
   }
   const prov = statics.get("ɵprov");
   if (prov) {
     const provided = option(prov, "providedIn");
     if (!t.isStringLiteral(provided)) unsupported("providedIn");
-    return t.decorator(t.callExpression(t.identifier("Injectable"), [t.objectExpression([t.objectProperty(t.identifier("providedIn"), t.stringLiteral(provided.value))])]));
+    return t.decorator(t.callExpression(core("Injectable"), [t.objectExpression([t.objectProperty(t.identifier("providedIn"), t.stringLiteral(provided.value))])]));
   }
   return null;
 }
