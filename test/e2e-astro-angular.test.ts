@@ -1,9 +1,35 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { BASE, identified, runSite, serve, serveDirectory, TIMEOUT } from "./support/e2e.ts";
-import { brokenImports, exists, modulePath, read, runOn, unresolvedModules } from "./support/run.ts";
+import { literalKey, parseForFile, t } from "../src/unpack/ast.ts";
+import { serve, TIMEOUT } from "./support/e2e.ts";
+import { brokenImports, exists, read, runOn, unresolvedModules } from "./support/run.ts";
+
+const ANGULAR_RUNTIME = "src/_chunks/angular-runtime.ts";
+
+const field = (object: t.ObjectExpression, name: string) => object.properties.find((part): part is t.ObjectProperty =>
+  t.isObjectProperty(part) && !part.computed && literalKey(part.key) === name)?.value;
+
+function ivyMetadata(node: t.Node | null | undefined, fieldName: "ɵcmp" | "ɵdir"): t.ObjectExpression[] {
+  const found: t.ObjectExpression[] = [];
+  if (node) t.traverseFast(node, (part) => {
+    if (t.isClassProperty(part) && part.static && !part.computed && literalKey(part.key) === fieldName &&
+        t.isCallExpression(part.value) && t.isObjectExpression(part.value.arguments[0])) found.push(part.value.arguments[0]);
+  });
+  return found;
+}
+
+function ids(node: t.Node | null | undefined): string[] {
+  return t.isArrayExpression(node) && node.elements.every((id) => t.isIdentifier(id)) ? node.elements.map((id) => id.name) : [];
+}
+
+function selectors(metadata: t.ObjectExpression): string[][] {
+  const value = field(metadata, "selectors");
+  return t.isArrayExpression(value) ? value.elements.map((row) => t.isArrayExpression(row) && row.elements.every((part) => t.isStringLiteral(part)) ? row.elements.map((part) => part.value) : []) : [];
+}
+
+function declaredDirective(program: t.Program, name: string): string[][][] {
+  return program.body.flatMap((node) => t.isVariableDeclaration(node) ? node.declarations.flatMap(({ id, init }) =>
+    t.isIdentifier(id, { name }) ? ivyMetadata(init, "ɵdir").map(selectors) : []) : []);
+}
 
 describe("meta-frameworks", () => {
   test(
@@ -44,9 +70,54 @@ describe("angular", () => {
       expect(manifest.bundler.adapter).toBe("angular");
       for (const pkg of ["@angular/core", "@angular/router"]) expect(manifest.summary.quality.identifiedPackages).toContain(pkg);
       expect(await exists(outDir, "tsconfig.json")).toBe(true);
-      expect(await read(outDir, "src/main.ts")).toContain("bootstrapApplication(AppComponent");
+      expect(manifest.sourceReadiness).toEqual({ status: "source-exported", buildVerification: "not-run" });
+      const pkg = JSON.parse(await read(outDir, "package.json"));
+      expect(pkg.dependencies["@angular/core"]).toBeTruthy();
+      expect(pkg.dependencies["@angular/router"]).toBeUndefined();
+      expect(pkg.scripts.start).toBe("node .unbundle/start.mjs");
+      expect(pkg.scripts.build).toBeUndefined();
+
+      const main = await read(outDir, "src/main.ts");
+      expect(main).toContain("bootstrapApplication(AppComponent");
       const app = await read(outDir, "src/app/app.component.ts");
-      expect(app).toContain('import { RouterOutlet, RouterLink } from "@angular/router";');
+      // These classes and the router provider are part of the same captured DI runtime.
+      // A similarly named npm import could resolve yet refer to different tokens.
+      const entry = manifest.modules.find((module) => module.localPath === "src/main.ts");
+      expect(entry?.parts).toContain(ANGULAR_RUNTIME);
+      expect(entry?.parts).toContain("src/app/app.component.ts");
+      const capture = manifest.files.find((file) => file.url === entry?.chunkUrl);
+      expect(capture?.localPath).toMatch(/^\.chunks\//);
+      const original = parseForFile(capture!.localPath!, await read(outDir, capture!.localPath!)).program;
+      const appRoot = ivyMetadata(original, "ɵcmp").find((metadata) => selectors(metadata).some(([selector]) => selector === "app-root"));
+      expect(appRoot).toBeDefined();
+      const capturedDirectives = ids(field(appRoot!, "dependencies"));
+      expect(capturedDirectives).toHaveLength(2);
+
+      const appAst = parseForFile("app.component.ts", app).program;
+      const imports = appAst.body.filter((statement) => t.isImportDeclaration(statement));
+      const runtimeImport = imports.find((statement) => statement.source.value === "../_chunks/angular-runtime");
+      expect(runtimeImport?.specifiers).toHaveLength(2);
+      const bindings = runtimeImport?.specifiers.filter((specifier) => t.isImportSpecifier(specifier)) ?? [];
+      expect(bindings.map((specifier) => literalKey(specifier.imported))).toEqual(capturedDirectives);
+      expect(app).toContain(`imports: [${bindings.map((specifier) => specifier.local.name).join(", ")}]`);
+      expect(imports.some((statement) => statement.source.value === "@angular/router")).toBe(false);
+
+      const runtime = parseForFile(ANGULAR_RUNTIME, await read(outDir, ANGULAR_RUNTIME)).program;
+      for (const [index, selector] of [["router-outlet"], ["", "routerLink", ""]].entries()) {
+        expect(declaredDirective(original, capturedDirectives[index]!)).toEqual([[selector]]);
+        expect(declaredDirective(runtime, capturedDirectives[index]!)).toEqual([[selector]]);
+      }
+      const boot = runtime.body.find((statement): statement is t.FunctionDeclaration => t.isFunctionDeclaration(statement) && statement.id?.name === "bootstrapApplication");
+      expect(boot?.params).toHaveLength(3);
+      expect(t.isIdentifier(boot?.params[2]) && boot.params[2].optional).toBe(true);
+      const mainAst = parseForFile("main.ts", main).program;
+      const provider = mainAst.body.find((statement): statement is t.ImportDeclaration => t.isImportDeclaration(statement) && statement.source.value === "./_chunks/angular-runtime")
+        ?.specifiers.find((specifier) => t.isImportSpecifier(specifier) && specifier.local.name !== "bootstrapApplication");
+      expect(t.isImportSpecifier(provider)).toBe(true);
+      const providerName = t.isImportSpecifier(provider) ? literalKey(provider.imported) : null;
+      expect(runtime.body.some((statement) => t.isFunctionDeclaration(statement) && statement.id?.name === providerName)).toBe(true);
+      expect(original.body.some((statement) => t.isFunctionDeclaration(statement) && statement.id?.name === providerName)).toBe(true);
+      expect(main).toContain(`${provider?.local.name}(routes)`);
       expect(app).toContain('<a routerLink="/about">About</a>');
       expect(app).toContain("<router-outlet />");
       const counter = await read(outDir, "src/app/counter/counter.component.ts");
