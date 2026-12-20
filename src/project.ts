@@ -1,5 +1,5 @@
 import { parse } from "node-html-parser";
-import { posix } from "node:path";
+import { posix, win32 } from "node:path";
 import type { OutputTree } from "./output.ts";
 import type { OutputFile } from "./types.ts";
 import { literalKey, parseProgram, print, t, traverse } from "./unpack/ast.ts";
@@ -368,8 +368,12 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   add("package.json", json({ name: info.host.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[._-]+/, "") || "site", private: true, type: "module", scripts: allScripts, dependencies, ...(Object.keys(devDependencies).length ? { devDependencies } : {}) }));
   if (config) add(info.typescript ? "nuxt.config.ts" : "nuxt.config.js", config.code);
 
-  const paths: Record<string, string[]> = { "~/*": [`${root}/*`], "@/*": [`${root}/*`], ...(nuxt ? { "~~/*": ["./*"] } : { "@vendor/*": ["vendor/*"] }) };
-  for (const [alias, target] of info.aliases ?? []) paths[alias] = [target];
+  // Path substitutions resolve relative to this config without the deprecated baseUrl.
+  const paths: Record<string, string[]> = { "~/*": [`./${root}/*`], "@/*": [`./${root}/*`], ...(nuxt ? { "~~/*": ["./*"] } : { "@vendor/*": ["./vendor/*"] }) };
+  for (const [alias, target] of info.aliases ?? []) {
+    const rooted = posix.isAbsolute(target) || win32.isAbsolute(target) || /^\.{1,2}(?:[\\/]|$)/.test(target);
+    paths[alias] = [rooted ? target : `./${target}`];
+  }
   const compilerOptions: Record<string, unknown> = {
     target: "esnext",
     module: "esnext",
@@ -380,7 +384,6 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
     noEmit: true,
     skipLibCheck: true,
     resolveJsonModule: true,
-    baseUrl: ".",
     paths,
   };
   if (info.typescript) compilerOptions.strict = false;
