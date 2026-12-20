@@ -41,10 +41,11 @@ async function startVite() {
   } catch (err) {
     if (!(err instanceof Error) || !("code" in err) || err.code !== "ERR_MODULE_NOT_FOUND" || !err.message.includes("Cannot find package 'vite'")) throw err;
     const cli = process.env.npm_execpath;
-    const npm = cli ? process.execPath : process.platform === "win32" ? "npm.cmd" : "npm";
-    const args = [...(cli ? [cli] : []), "install", "--ignore-scripts", "--no-audit", "--no-fund"];
-    const installed = spawnSync(npm, args, { cwd: root, stdio: "inherit", shell: !cli && process.platform === "win32" });
-    if (installed.error || installed.status !== 0) throw installed.error ?? new Error(`npm install exited with ${installed.status}`);
+    const bun = process.env.npm_config_user_agent?.startsWith("bun/") === true;
+    const installer = bun ? cli || "bun" : cli ? process.execPath : process.platform === "win32" ? "npm.cmd" : "npm";
+    const args = bun ? ["install", "--ignore-scripts"] : [...(cli ? [cli] : []), "install", "--ignore-scripts", "--no-audit", "--no-fund"];
+    const installed = spawnSync(installer, args, { cwd: root, stdio: "inherit", shell: !bun && !cli && process.platform === "win32" });
+    if (installed.error || installed.status !== 0) throw installed.error ?? new Error(`${bun ? "bun" : "npm"} install exited with ${installed.status}`);
     vite = await import(vitePackage);
   }
   const snapshotAssets = {
@@ -133,11 +134,20 @@ function startStatic() {
   });
 }
 
-if (preview.mode === "vite" && !process.argv.includes("--snapshot")) {
+const source = process.argv.includes("--source");
+const snapshot = process.argv.includes("--snapshot");
+if (source && snapshot) {
+  console.error("Choose either --source or --snapshot, not both.");
+  process.exitCode = 1;
+} else if (snapshot) startStatic();
+else if (preview.mode === "vite") {
   try {
     await startVite();
   } catch (err) {
-    console.warn(`Could not start Vite: ${err instanceof Error ? err.message : String(err)}\nStarting the editable snapshot.`);
-    startStatic();
+    console.error(`Could not start from src/: ${err instanceof Error ? err.message : String(err)}\nFor the captured site instead, run start with --snapshot.`);
+    process.exitCode = 1;
   }
+} else if (source) {
+  console.error("This output has no runnable recovered source entry. Omit --source to start its captured snapshot.");
+  process.exitCode = 1;
 } else startStatic();

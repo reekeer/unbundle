@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import { DIRS, type OutputTree } from "./output.ts";
-import { parseProgram, t } from "./unpack/ast.ts";
+import { parseForFile, parseProgram, t, traverse } from "./unpack/ast.ts";
 import type { OutputFile } from "./types.ts";
 import { insertPageMeta, nuxtPages } from "./refine/pages.ts";
 import { decompileMessages, defaultExportJson, inlineLocaleModules, nuxtLocales } from "./refine/i18n.ts";
@@ -206,6 +206,49 @@ function rewrite(path: string, next: string, specifier: string, moves: Map<strin
   return relative(next, target) + tail;
 }
 
+function rewriteScriptSpecifiers(path: string, code: string, map: (specifier: string) => string): string {
+  if (!/["'`]\.{1,2}\//.test(code)) return code;
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const replace = (node: t.Node | null | undefined) => {
+    if (node?.start == null || node.end == null) return;
+    const value = t.isStringLiteral(node) ? node.value : t.isTemplateLiteral(node) && !node.expressions.length ? node.quasis[0]?.value.cooked : null;
+    if (value == null || !/^\.{1,2}\//.test(value)) return;
+    const next = map(value);
+    if (next !== value) edits.push({ start: node.start, end: node.end, text: JSON.stringify(next) });
+  };
+  try {
+    traverse(parseForFile(path, code), {
+      ImportDeclaration({ node }) { replace(node.source); },
+      ExportNamedDeclaration({ node }) { replace(node.source); },
+      ExportAllDeclaration({ node }) { replace(node.source); },
+      TSImportType({ node }) { replace(node.argument); },
+      ImportExpression({ node }) { replace(node.source); },
+      CallExpression({ node, scope }) {
+        if (t.isImport(node.callee) || (t.isIdentifier(node.callee, { name: "require" }) && !scope.hasBinding("require"))) replace(node.arguments[0]);
+      },
+      NewExpression({ node, scope }) {
+        if (!t.isIdentifier(node.callee, { name: "URL" }) || scope.hasBinding("URL")) return;
+        const base = node.arguments[1];
+        if (t.isMemberExpression(base) && !base.computed && t.isIdentifier(base.property, { name: "url" }) &&
+            t.isMetaProperty(base.object) && base.object.meta.name === "import" && base.object.property.name === "meta") replace(node.arguments[0]);
+      },
+    });
+  } catch {
+    // Keep unparseable recovered code for the recovery diagnostics, without guessing at its strings.
+    return code;
+  }
+  for (const { start, end, text } of edits.sort((a, b) => b.start - a.start)) code = code.slice(0, start) + text + code.slice(end);
+  return code;
+}
+
+function rewriteCodeSpecifiers(path: string, content: string, map: (specifier: string) => string): string {
+  if (!/\.(?:vue|svelte)$/.test(path)) return rewriteScriptSpecifiers(path, content, map);
+  return content.replace(/(<script\b([^>]*)>)([\s\S]*?)(<\/script\s*>)/gi, (_all, opening: string, attrs: string, body: string, closing: string) => {
+    const ext = /\blang\s*=\s*["']?(tsx?)(?=["'\s]|$)/i.exec(attrs)?.[1]?.toLowerCase() ?? "js";
+    return opening + rewriteScriptSpecifiers(`${path}.${ext}`, body, map) + closing;
+  });
+}
+
 export function projectLayout(tree: OutputTree, adapter: string | null, typescript = false): Map<string, string> {
   if (adapter === "nuxt") for (const file of inlineLocaleModules(tree.all())) tree.add(file);
   const files = tree.all();
@@ -241,8 +284,7 @@ export function projectLayout(tree: OutputTree, adapter: string | null, typescri
     const next = moves.get(path)!;
     if (typescript && path.endsWith(".vue") && !next.startsWith("vendor/")) file.content = file.content.replace(/<script(\s+setup)?>/, '<script$1 lang="ts">');
     if (CODE.test(path)) {
-      if (!next.startsWith("vendor/")) file.content = file.content.replace(/^[ \t]*import\s*(["'])(\.\.?\/[^"'\n]+)\1;?[ \t]*\n/gm, (line, quote: string, specifier: string) => (/\.(css|scss|sass|less)(\?.*)?$/.test(specifier) || !resolveOld(path, specifier, moves) ? line : ""));
-      file.content = file.content.replace(/(["'`])(\.\.?\/[^"'`\n]*?)\1/g, (match, quote: string, specifier: string) => `${quote}${rewrite(path, next, specifier, moves)}${quote}`);
+      file.content = rewriteCodeSpecifiers(path, file.content, (specifier) => rewrite(path, next, specifier, moves));
     } else if (path.endsWith(".css")) {
       file.content = file.content
         .replace(/url\(\s*(["']?)(\.\.?\/[^"')]+)\1\s*\)/g, (match, quote: string, specifier: string) => `url(${quote}${rewrite(path, next, specifier, moves)}${quote})`)

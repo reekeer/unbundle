@@ -76,6 +76,8 @@ export function splitEntry(tree: OutputTree): Map<string, string> {
       main.add(stmt);
     }
     const imports = body.filter((s): s is t.ImportDeclaration => t.isImportDeclaration(s));
+    // Named-binding use cannot determine when a side-effect-only module must run.
+    if (imports.some((decl) => decl.specifiers.length === 0)) continue;
     const exportList = body.filter((s): s is t.ExportNamedDeclaration => t.isExportNamedDeclaration(s) && !s.declaration && !s.source);
     const rest = body.filter((s) => !main.has(s) && !t.isImportDeclaration(s) && !exportList.includes(s as t.ExportNamedDeclaration));
     const declared = rest.filter((s) => t.isDeclaration(s)).length;

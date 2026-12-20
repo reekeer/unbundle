@@ -67,17 +67,20 @@ A failed request never stops the run; it is listed in `.unbundle/manifest.json`.
 ```sh
 unbundle https://example.com
 cd unbun/example.com
-npm start
+npm run start -- --source   # or: bun run start --source
 ```
 
-Open the localhost URL printed by the launcher. For a recovered Vite app, the
-launcher installs the dependencies when needed and serves the files in `src/`
-with Vite. Other sites open an editable snapshot of the captured
-HTML, scripts and styles. The launcher prints what to edit, and a browser reload
-shows the changes. To open a Vite site's snapshot, run `npm start -- --snapshot`.
-Set `PORT` to choose a different local port.
-The manifest's `preview.routes` lists each captured URL and the local file
-served for it in snapshot mode.
+For supported Vite output, open the printed localhost URL and edit `src/`.
+The launcher uses Vite to serve those edits, installing missing dependencies
+if needed. Use `npm run build` to test a production build. With `--source`, the
+launcher exits if there's no runnable source entry. If starting Vite fails, it
+reports the error rather than serving captured files instead.
+
+Without `--source`, `npm start` starts Vite when available and opens the
+captured snapshot for other outputs. Use `npm start -- --snapshot` to choose
+the snapshot explicitly. Edit `preview/` and reload to see snapshot changes.
+Set `PORT` to choose the localhost port. The manifest's `preview.routes` maps
+captured URLs to their snapshot files.
 
 The snapshot uses the captured client files. Routes that depend on a server, API,
 or sign-in may require a separate backend.

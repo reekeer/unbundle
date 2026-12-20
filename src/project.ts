@@ -13,12 +13,18 @@ export interface ProjectInfo {
   aliases?: ReadonlyMap<string, string>;
   html?: string;
   base?: string;
+  viteEntry?: { path: string; url: string; baseUrl: string };
 }
 
-function viteIndexHtml(html: string, entry: string, base: string): string {
+function viteIndexHtml(html: string, entry: string, base: string, captured?: ProjectInfo["viteEntry"]): string {
   const root = parse(html, { comment: false, blockTextElements: { script: true, style: true, noscript: true, pre: true, textarea: true } });
   const built = (url: string) => /\/assets\/[^/]+\.(m?js|css)$/.test(url) || /\/assets\/[^/]+-[\w-]{8}\.(m?js|css)$/.test(url);
-  for (const el of root.querySelectorAll("script[src]")) if (built(el.getAttribute("src") ?? "")) el.remove();
+  for (const el of root.querySelectorAll("script[src]")) {
+    const src = el.getAttribute("src") ?? "";
+    const url = captured && URL.parse(src, captured.baseUrl);
+    if (url) url.hash = "";
+    if (built(src) || (url && url.href === captured?.url)) el.remove();
+  }
   for (const el of root.querySelectorAll("link")) {
     const rel = el.getAttribute("rel") ?? "";
     if (/modulepreload|preload|prefetch/.test(rel) || (rel === "stylesheet" && built(el.getAttribute("href") ?? ""))) el.remove();
@@ -277,7 +283,9 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   const root = nuxt ? "app" : "src";
   if (nuxt) dropAutoImports(tree, root);
   const files = tree.all();
-  const viteMain = info.adapter === "vite" ? files.find((file) => /^src\/main\.(tsx|ts|jsx|js)$/.test(file.path)) : undefined;
+  const viteMain = info.adapter === "vite"
+    ? files.find((file) => file.path === info.viteEntry?.path) ?? files.find((file) => /^src\/main\.(tsx|ts|jsx|js)$/.test(file.path))
+    : undefined;
   if (viteMain && /\.jsx?$/.test(viteMain.path)) viteReactEntry(viteMain, files);
   const code = files.filter((f) => (f.kind === "module" || f.kind === "script") && f.path.startsWith(`${root}/`) && /\.(m?[jt]sx?|vue)$/.test(f.path));
   const vue = files.some((f) => f.path.endsWith(".vue")) || nuxt;
@@ -344,7 +352,7 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
       main.content = lines.join("\n");
     }
     if (info.html && main) {
-      const index = viteIndexHtml(info.html, main.path, info.base ?? "/");
+      const index = viteIndexHtml(info.html, main.path, info.base ?? "/", info.viteEntry);
       if (index) tree.add({ path: "index.html", content: index, kind: "data", renamable: false });
     }
     tree.add({ path: info.typescript ? "vite.config.ts" : "vite.config.js", content: config, kind: "data", renamable: false });

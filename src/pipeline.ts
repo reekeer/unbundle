@@ -17,6 +17,7 @@ import { identifyAndRename } from "./refine/identify.ts";
 import { analyzeIcons, detectFramework, replaceIcons } from "./refine/icons.ts";
 import { buildFunctionIndex, stringPackages, entryExports, libraryStrings, packageVersions, loadFingerprints, matchLocals, printModule, vendorExportNames, type FingerprintDb, type LibraryComponent } from "./refine/fingerprint.ts";
 import { moduleSpecifier } from "./unpack/ast.ts";
+import { chunkStem } from "./unpack/wrappers.ts";
 import { splitHoisted, type HoistedLabel } from "./unpack/hoisted.ts";
 import { deminifyCode } from "./refine/deminify.ts";
 import { formatContent, parserFor } from "./refine/format.ts";
@@ -203,7 +204,11 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   safe(ctx, "layout", () => dropReexportLeftovers(tree), 0);
   if (adapter.name === "astro") await rebuildAstro(ctx, tree, pages, layout, modules, moved);
   relocateManifest(stashPages(tree, !!options.standalone), modules, missing, [...entries, ...unpacked.entries], unpacked.sources);
-  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, html: start.html, base: scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/` }), []);
+  const viteRefs = detection.adapter === "vite" ? htmlResources(start).filter((ref) => ref.type === "module" && ref.initiator === "parser" && new URL(ref.url).origin === start.url.origin) : [];
+  const viteRef = viteRefs.length === 1 ? viteRefs[0] : undefined;
+  const viteModule = viteRef && modules.find((mod) => mod.chunkUrl === viteRef.url && mod.id === chunkStem(viteRef.url) && mod.group === "app" && mod.localPath?.startsWith("src/"));
+  const viteEntry = viteRef && viteModule?.localPath ? { path: viteModule.localPath, url: viteRef.url, baseUrl: start.baseUrl.href } : undefined;
+  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, html: start.html, base: scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/`, viteEntry }), []);
   if (detection.adapter === "vite" && tree.all().some((f) => f.path === "index.html")) for (const file of tree.all()) if (/^src\/_chunks\/scripts\/inline\//.test(file.path)) tree.remove(file.path);
 
   safe(ctx, "exports", () => dedupeExports(tree), 0);
@@ -480,7 +485,16 @@ async function loadResources(ctx: Run, adapter: BundlerAdapter, pages: Page[]): 
 
   const enqueue = (refs: AssetRef[], referrer: URL, pageBase = start.baseUrl.href) => {
     for (const ref of refs) {
-      if (queued.has(ref.url) || ref.type === "document" || ref.type === "sourcemap") continue;
+      if (ref.type === "document" || ref.type === "sourcemap") continue;
+      if (queued.has(ref.url)) {
+        // A HAR identifies JavaScript by MIME, not by whether it was loaded as a module.
+        // A later static import provides stronger evidence without another request.
+        const captured = assets.get(ref.url);
+        if (ref.type === "module" && captured?.ref.type === "script" && captured.ref.initiator === "har") {
+          captured.ref = { ...captured.ref, type: "module" };
+        }
+        continue;
+      }
       queued.add(ref.url);
       const url = new URL(ref.url);
       const owned = (url.origin === start.url.origin && !url.pathname.startsWith("/cdn-cgi/")) || adapter.ownsUrl?.(url, start) || ctx.options.includeExternal;
