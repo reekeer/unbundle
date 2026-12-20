@@ -23,6 +23,7 @@ import { deminifyCode } from "./refine/deminify.ts";
 import { formatContent, parserFor } from "./refine/format.ts";
 import { mergeStyles } from "./refine/styles.ts";
 import { lazyViteStyles } from "./refine/vite-styles.ts";
+import { reactRuntimeVersions } from "./refine/runtime-versions.ts";
 import { organizeModules } from "./refine/organize.ts";
 import { splitEntry } from "./refine/entry.ts";
 import { astroProject, isImported, pruneOrphans } from "./refine/astro.ts";
@@ -113,6 +114,8 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const baseFingerprints = await loadFingerprints(process.env.UNBUNDLE_FINGERPRINTS);
   const scripts = [...assets.values()].filter(isScript);
   const versionHints = adapter.packageVersions?.(start, scripts) ?? new Map<string, string>();
+  const runtimeVersions = reactRuntimeVersions(scripts.map((asset) => asset.body));
+  if (runtimeVersions.size) log.debug(`captured React runtime versions: ${[...runtimeVersions].map(([name, version]) => `${name}@${version}`).join(", ")}`);
   const fingerprints = options.learn ? await learnFingerprints(baseFingerprints, scripts, maps.values(), versionHints, (message) => log.debug(message)) : baseFingerprints;
   const originalVersions = packageVersions(baseFingerprints);
   const learnedPackages = [...packageVersions(fingerprints)].filter(([name, version]) => originalVersions.get(name) !== version).map(([name, version]) => ({ package: name, version }));
@@ -214,7 +217,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const viteModule = viteRef && modules.find((mod) => mod.chunkUrl === viteRef.url && mod.id === chunkStem(viteRef.url) && mod.group === "app" && mod.localPath?.startsWith("src/"));
   const viteEntry = viteRef && viteModule?.localPath ? { path: viteModule.localPath, url: viteRef.url, baseUrl: start.baseUrl.href } : undefined;
   const projectBase = scope === "/" ? "/" : `${scope.replace(/\/+$/, "")}/`;
-  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, html: start.html, base: projectBase, viteEntry }), []);
+  safe(ctx, "project files", () => writeProjectFiles(tree, { host: start.url.hostname, adapter: detection.adapter, typescript, versions: projectVersions, runtimeVersions, html: start.html, base: projectBase, viteEntry }), []);
   if (detection.adapter === "vite" && tree.all().some((f) => f.path === "index.html")) for (const file of tree.all()) if (/^src\/_chunks\/scripts\/inline\//.test(file.path)) tree.remove(file.path);
 
   safe(ctx, "exports", () => dedupeExports(tree), 0);

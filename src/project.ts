@@ -10,6 +10,8 @@ export interface ProjectInfo {
   adapter: string | null;
   typescript: boolean;
   versions: ReadonlyMap<string, string>;
+  /** Versions read from the capture, not versions of fingerprint exemplars. */
+  runtimeVersions?: ReadonlyMap<string, string>;
   aliases?: ReadonlyMap<string, string>;
   html?: string;
   base?: string;
@@ -317,6 +319,8 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
   if (packages.has("vue") && (nuxt || files.some((f) => /from\s*["']vue-router["']/.test(f.content)))) packages.add("vue-router");
   if (files.some((f) => f.kind === "style" && /tailwind\.css$/.test(f.path))) packages.add("tailwindcss");
   const version = (name: string) => {
+    const observed = info.runtimeVersions?.get(name);
+    if (observed) return observed;
     const own = info.versions.get(name) ?? (name === "react-dom" ? info.versions.get("react") : undefined);
     const sibling = /^@[^/]+\/shared$/.test(name) ? info.versions.get(name.replace(/\/shared$/, "/core")) : undefined;
     const picked = sibling && own && sibling.split(".")[0] !== own.split(".")[0] ? sibling : own;
