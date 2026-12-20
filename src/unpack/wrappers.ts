@@ -115,6 +115,47 @@ function namespaceLocal(wrapper: Wrapper): string {
   return `${wrapper.name.replace(/[^\w$]/g, "_")}Module`;
 }
 
+function startupCall(call: NodePath<t.CallExpression>, program: NodePath<t.Program>): boolean {
+  let at: NodePath = call;
+  while (at.parentPath?.isCallExpression() && at.parentPath.node.arguments.some((arg) => arg === at.node)) at = at.parentPath;
+  const parent = at.parentPath;
+  if (parent?.isExpressionStatement()) return parent.parentPath === program;
+  return !!parent?.isVariableDeclarator() && parent.node.init === at.node && parent.parentPath?.parentPath === program;
+}
+
+function exportedWrapperNames(ast: t.File, wrappers: Map<string, Wrapper>): string[] | null {
+  const plan = (program: NodePath<t.Program>): string[] | null => {
+    const names: string[] = [];
+    for (const wrapper of wrappers.values()) {
+      const binding = program.scope.getOwnBinding(wrapper.name);
+      if (!binding) return null;
+      let exported = false;
+      let eager = false;
+      for (const ref of binding.referencePaths) {
+        const parent = ref.parentPath;
+        if (parent?.isCallExpression() && parent.node.callee === ref.node && !parent.node.arguments.length) {
+          eager ||= startupCall(parent, program);
+        } else if (parent?.isExportSpecifier() && parent.node.local === ref.node && parent.parentPath?.isExportNamedDeclaration() && !parent.parentPath.node.source) {
+          exported = true;
+        } else return null;
+      }
+      // Extraction imports the provider eagerly. Do not do that solely to publish an unused lazy accessor.
+      const local = namespaceLocal(wrapper);
+      if (exported && (!eager || !binding.constant || program.scope.hasBinding(local, true) || program.scope.hasGlobal(local))) return null;
+      if (exported) names.push(wrapper.name);
+    }
+    return names;
+  };
+  let result: string[] | null = null;
+  traverse(ast, {
+    Program(program) {
+      result = plan(program);
+      program.stop();
+    },
+  });
+  return result;
+}
+
 function wrapperRewriter(wrapper: Wrapper, wrappers: Map<string, Wrapper>) {
   return (state: RewriteState): void => {
     const { fn } = state;
@@ -141,6 +182,9 @@ export function unpackWrappedBundle(code: string, chunkUrl: string, namespace: s
   const statements = containerBody(ast);
   const wrappers = findWrappers(statements, stem);
   if (!wrappers.size) return null;
+  const exported = statements === ast.program.body && ast.program.sourceType === "module" ? exportedWrapperNames(ast, wrappers) : [];
+  if (!exported) return null;
+  const bridges = new Set(exported);
 
   const modules: ModuleRecord[] = [];
   const skipped: Array<{ id: string; reason: string }> = [];
@@ -149,6 +193,7 @@ export function unpackWrappedBundle(code: string, chunkUrl: string, namespace: s
       const built = buildModule(wrapper.factory, wrapperRewriter(wrapper, wrappers));
       modules.push({ id: wrapper.id, namespace, origin: "library", chunkUrl, code: built.code, deps: built.deps });
     } catch (err) {
+      if (bridges.has(wrapper.name)) return null;
       skipped.push({ id: wrapper.id, reason: `rewrite failed: ${err instanceof Error ? err.message : String(err)}` });
     }
   }
@@ -160,6 +205,24 @@ export function unpackWrappedBundle(code: string, chunkUrl: string, namespace: s
     if (!stmt.declarations.length) statements.splice(i, 1);
   }
   const deps = new Set<string>();
+  if (exported.length) {
+    const bridgeId = `${stem}~bundle-accessors`;
+    const bridgeImports: t.ImportDeclaration[] = [];
+    const bridgeExports: t.ExportNamedDeclaration[] = [];
+    const bridgeDeps: string[] = [];
+    for (const name of exported) {
+      const wrapper = wrappers.get(name)!;
+      const local = namespaceLocal(wrapper);
+      bridgeImports.push(t.importDeclaration([t.importNamespaceSpecifier(t.identifier(local))], t.stringLiteral(moduleSpecifier(wrapper.id))));
+      bridgeExports.push(t.exportNamedDeclaration(t.variableDeclaration("var", [t.variableDeclarator(t.identifier(name), t.arrowFunctionExpression([], t.identifier(local)))])));
+      bridgeDeps.push(wrapper.id);
+    }
+    // Keep original export bindings without keeping a second copy of the bundled library or factory.
+    const bridge = t.file(t.program([...bridgeImports, ...bridgeExports], [], "module"));
+    modules.push({ id: bridgeId, namespace, origin: "app", nameHint: "bundleAccessors", chunkUrl, code: print(bridge), deps: bridgeDeps });
+    statements.unshift(t.importDeclaration(exported.map((name) => t.importSpecifier(t.identifier(name), t.identifier(name))), t.stringLiteral(moduleSpecifier(bridgeId))));
+    deps.add(bridgeId);
+  }
   rewriteLazyRequires(statements, deps);
   const require = webpackRequireName(statements);
   let body = statements;
