@@ -5,6 +5,10 @@ import { join } from "node:path";
 import { angularSourceCode } from "../src/refine/angular.ts";
 import { parseProgram } from "../src/unpack/ast.ts";
 
+function parseErrors(code: string): Array<{ message: string }> {
+  return (parseProgram(code) as { errors?: Array<{ message: string }> }).errors ?? [];
+}
+
 const component = `export class Widget {
   static ɵcmp = ɵɵdefineComponent({
     selectors: [["app-widget"]], encapsulation: 2,
@@ -28,7 +32,7 @@ test("recovers Angular decorators without rebinding colliding helpers, parameter
   expect(recovered).toContain("@AngularComponent2(");
   expect(recovered).toContain("export function Component(value)");
   expect(recovered).toContain('Component("preserved")');
-  expect(parseProgram(recovered!).errors).toEqual([]);
+  expect(parseErrors(recovered!)).toEqual([]);
 
   const dir = await mkdtemp(join(tmpdir(), "unbundle-angular-bindings-"));
   try {
@@ -64,7 +68,7 @@ test("reuses existing Angular aliases and does not append named imports to a nam
   expect(reused).toContain("@CoreComponent(");
   expect(reused).toContain('import * as AngularCore from "@angular/core"');
   expect(reused).toContain("Component as CoreComponent");
-  expect(parseProgram(reused!).errors).toEqual([]);
+  expect(parseErrors(reused!)).toEqual([]);
 
   const namespaced = angularSourceCode(`
     import * as AngularCore from "@angular/core";
@@ -73,5 +77,5 @@ test("reuses existing Angular aliases and does not append named imports to a nam
   `);
   expect(namespaced).toContain('import * as AngularCore from "@angular/core"');
   expect(namespaced).toContain('import { Component, ViewEncapsulation } from "@angular/core"');
-  expect(parseProgram(namespaced!).errors).toEqual([]);
+  expect(parseErrors(namespaced!)).toEqual([]);
 });
