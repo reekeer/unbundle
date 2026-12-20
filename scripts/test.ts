@@ -5,7 +5,7 @@ import { dirname, join, relative, resolve } from "node:path";
 const ROOT = resolve(import.meta.dir, "..");
 const LOCAL = resolve(process.env.UNBUNDLE_TEST_DIR ?? join(homedir(), ".cache", "unbundle-test"));
 const ROOT_FILES = ["package.json", "bun.lock", "tsconfig.json", "fingerprints.sigdb", "icons.sigdb"];
-const TREES = ["src", "test/support", "test/fixtures/sites"];
+const TREES = ["src", "scripts/fingerprints", "test/support", "test/fixtures/sites"];
 
 function list(dir: string): string[] {
   if (!existsSync(dir)) return [];
