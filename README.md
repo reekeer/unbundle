@@ -120,6 +120,7 @@ unbun/<host>/
   preview/               editable snapshot for npm start
   .unbundle/
     manifest.json        URL → file, bundler, modules, coverage, findings, errors, quality
+    original-sources/    unmodified originals from maps kept alongside a reconstructed graph, when present
     strings.json         every string literal, endpoints and URLs first
     network.har          every request made (DevTools → Network → Import HAR)
 ```
@@ -131,7 +132,8 @@ The output opens in VS Code as a project: relative imports resolve, library code
 
 - `coverage`: loaders the emulator could not follow (`import(x)`, `script.src = …`, workers)
   with file and line, modules that were referenced but not recovered, partially unpacked
-  chunks (`unrecoveredChunks`), and failed resources;
+  chunks (`unrecoveredChunks`), missing originals in source maps (`sourceMapGaps`),
+  and failed resources;
 - `recovery`: syntax, local import and export problems, and unsupported Angular template instructions;
 - `bundler.formats`: formats actually unpacked, alongside `bundler.framework` and its
   version when detected for Angular;
@@ -141,6 +143,12 @@ The output opens in VS Code as a project: relative imports resolve, library code
   Firebase, Supabase, Clerk, Auth0, NextAuth, Turnstile, reCAPTCHA, hCaptcha);
 - `summary.quality`: readable module names, share of 1–2 letter identifiers, recognized
   packages.
+
+If a map omits some original files, Unbundle recovers readable code from the compiled
+asset instead of treating the mapped project as complete. Available originals are kept
+unchanged in `.unbundle/original-sources/`, outside the runnable tree. For a partially
+mapped Vite site, edit the reconstructed `src/`: its compiled chunk imports are kept in
+one graph, and the archived files are references, not extra entry points.
 
 ## Supported bundlers and frameworks
 

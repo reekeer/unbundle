@@ -41,7 +41,7 @@ import { angularSourceCode } from "./refine/angular.ts";
 import { ModuleGraph } from "./refine/module-graph.ts";
 import { learnFingerprints } from "./refine/learn.ts";
 import type { Asset, AssetRef, BundlerAdapter, ChunkEnv, Coverage, DiscoverContext, FileEntry, Issue, LoaderFinding, Manifest, ModuleRecord, Options, Page, Quality, SourceMapResult, StylesOutput } from "./types.ts";
-import { decodeDataUrl, looksLikeSourceMap, sourceMapCandidates, unpackSourceMap } from "./unpack/sourcemap.ts";
+import { decodeDataUrl, looksLikeSourceMap, removeSourceMapDirectives, sourceMapCandidates, unpackSourceMap } from "./unpack/sourcemap.ts";
 
 const MIN_ADAPTER_SCORE = 0.3;
 const MAX_ROUNDS = 12;
@@ -236,6 +236,11 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const preview = await writePreview(tree, pages, assets, files, detection.adapter);
   log.start("8/9 format");
   await formatAll(ctx, tree);
+  // Keep archived originals out of layout, rewrites, formatting and project discovery.
+  for (const map of unpacked.archivedMaps) for (const source of map.sources) {
+    const file = tree.add({ path: posix.join(".unbundle/original-sources", source.path), content: source.content, kind: "raw", renamable: false });
+    unpacked.sources.push({ source: source.originalPath, localPath: file.path, mapUrl: map.mapUrl });
+  }
 
   log.start("9/9 write");
   recovery.push(...new ModuleGraph(tree.all()).issues());
@@ -245,7 +250,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const own = tree.all().filter((f) => (f.kind === "module" || f.kind === "script" || f.kind === "page") && /\.(m?[jt]sx?|vue|svelte|astro|html)$/.test(f.path) && !/(^|\/)(vendor|node_modules)\//.test(f.path));
   const findings = [...scanned.flatMap((f) => scanCrypto(f.path, f.content)), ...own.flatMap((f) => scanServices(f.path, f.content))];
   for (const finding of findings.filter((f) => f.kind === "proof-of-work")) log.warn(`proof-of-work: ${finding.file}:${finding.line} (${finding.name})`);
-  const coverage = coverageReport(ctx, adapter, { pages, all: assets, fresh: [] }, tree, entries, missing, scope, libraryStrings(fingerprints), libraryFunctions);
+  const coverage = coverageReport(ctx, adapter, { pages, all: assets, fresh: [] }, tree, files, missing, maps, scope, libraryStrings(fingerprints), libraryFunctions);
   if (coverage.status === "possibly-incomplete") log.warn("some code may be missing, see .unbundle/manifest.json#coverage");
   const outDir = join(options.outDir, hostDir(start.url));
   const quality = measureQuality(ctx, tree, modules, files, libraryPackages);
@@ -588,6 +593,7 @@ async function findSourceMaps(ctx: Run, adapter: BundlerAdapter, assets: Map<str
     [...assets.values()]
       .filter((a) => isScript(a) || a.ref.type === "style")
       .map(async (asset) => {
+        let incomplete: SourceMapResult | undefined;
         for (const candidate of sourceMapCandidates(asset)) {
           let text: string | null;
           try {
@@ -601,15 +607,20 @@ async function findSourceMaps(ctx: Run, adapter: BundlerAdapter, assets: Map<str
           if (!text || !looksLikeSourceMap(text)) continue;
           try {
             const result = unpackSourceMap(text, candidate.url, asset.ref.url, normalize);
-            if (!result.sources.length) {
-              ctx.report.warn({ stage: "sourcemap", url: candidate.url, message: "no sourcesContent, unpacking instead" });
+            if (result.missingContent.length) {
+              if (!incomplete || result.sources.length > incomplete.sources.length) incomplete = result;
               continue;
             }
+            if (!result.sources.length) continue;
             results.set(asset.ref.url, result);
             return;
           } catch (err) {
             ctx.report.warn({ stage: "sourcemap", url: candidate.url, message: `invalid map: ${errorMessage(err)}` });
           }
+        }
+        if (incomplete) {
+          results.set(asset.ref.url, incomplete);
+          ctx.report.warn({ stage: "sourcemap", url: asset.ref.url, message: `source map missing sourcesContent for ${count(incomplete.missingContent.length, "source")}; recovering the compiled asset instead` });
         }
       }),
   );
@@ -626,6 +637,7 @@ function staticPrefix(origin: URL, assets: Map<string, Asset>): string {
 interface Unpacked {
   entries: FileEntry[];
   sources: Manifest["sources"];
+  archivedMaps: SourceMapResult[];
   modules: ModuleRecord[];
   chunks: number;
   formats: Set<string>;
@@ -633,9 +645,14 @@ interface Unpacked {
 }
 
 function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<string, Asset>, maps: Map<string, SourceMapResult>, layout: Layout, tree: OutputTree, fingerprints: FingerprintDb): Unpacked {
-  const out: Unpacked = { entries: [], sources: [], modules: [], chunks: 0, formats: new Set(), styles: [] };
+  const out: Unpacked = { entries: [], sources: [], archivedMaps: [], modules: [], chunks: 0, formats: new Set(), styles: [] };
   const seenBodies = new Map<string, string>();
   const env: ChunkEnv = { importMap: new Map(pages.flatMap((page) => [...importMap(page)])) };
+  // A reconstructed Vite chunk imports other built chunks by their emitted names.
+  // Mixing those imports with original source trees would disconnect the entry graph.
+  const rebuildViteGraph = adapter.name === "vite" && [...assets.values()].some((asset) =>
+    isScript(asset) && !!maps.get(asset.ref.url)?.missingContent.length,
+  );
 
   for (const page of pages) {
     const file = tree.add({ path: layout.page(page.url), content: page.html, kind: "page", renamable: false });
@@ -652,7 +669,8 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
 
   for (const asset of assets.values()) {
     const url = asset.ref.url;
-    const base = { url, type: asset.ref.type, initiator: asset.ref.initiator };
+    const map = maps.get(url);
+    const base = { url, type: asset.ref.type, initiator: asset.ref.initiator, ...(map ? { sourceMap: map.mapUrl } : {}) };
     try {
       const raw = tree.add({ path: layout.raw(url), content: asset.body, kind: "raw", renamable: false, ...(asset.bytes ? { bytes: asset.bytes } : {}) });
       if (asset.ref.type === "media") {
@@ -660,23 +678,24 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
         out.entries.push({ ...base, localPath: file.path, status: "ok", via: "copy" });
         continue;
       }
-      const map = maps.get(url);
+      const archive = map && (map.missingContent.length > 0 || (rebuildViteGraph && isScript(asset)));
       if (map) {
         if (!map.mapUrl.startsWith("data:")) tree.add({ path: layout.raw(map.mapUrl), content: map.raw, kind: "raw", renamable: false });
-        for (const source of map.sources) {
+        if (archive) out.archivedMaps.push(map);
+        else for (const source of map.sources) {
           const file = tree.add({ path: layout.source(source.path), content: source.content, kind: "source", renamable: false });
           out.sources.push({ source: source.originalPath, localPath: file.path, mapUrl: map.mapUrl });
         }
       }
-      const withMap = map ? { via: "sourcemap" as const, sourceMap: map.mapUrl } : null;
+      const via = map && !archive ? "sourcemap" as const : "copy" as const;
 
       if (asset.ref.type === "style") {
         out.styles.push({ url, finalUrl: asset.finalUrl, css: asset.body });
-        out.entries.push({ ...base, localPath: raw.path, status: "ok", ...(withMap ?? { via: "copy" as const }) });
+        out.entries.push({ ...base, localPath: raw.path, status: "ok", via });
         continue;
       }
-      if (!isScript(asset) || withMap) {
-        out.entries.push({ ...base, localPath: raw.path, status: "ok", ...(withMap ?? { via: "copy" as const }) });
+      if (!isScript(asset) || via === "sourcemap") {
+        out.entries.push({ ...base, localPath: raw.path, status: "ok", via });
         continue;
       }
 
@@ -688,7 +707,9 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
       }
       seenBodies.set(hash, url);
 
-      const chunk = safe(ctx, `parseChunk ${url}`, () => adapter.parseChunk(asset, env), null);
+      // These maps describe captured bytes, not rewritten source locations.
+      const compiled = archive ? { ...asset, body: removeSourceMapDirectives(asset.body) } : asset;
+      const chunk = safe(ctx, `parseChunk ${url}`, () => adapter.parseChunk(compiled, env), null);
       const diagnostics = chunk?.diagnostics;
       const parse = diagnostics ? { parse: diagnostics.level, ...(diagnostics.level === "full" ? {} : { parseNotes: describeDiagnostics(diagnostics) }) } : {};
       if (diagnostics && diagnostics.level !== "full") {
@@ -704,7 +725,7 @@ function unpack(ctx: Run, adapter: BundlerAdapter, pages: Page[], assets: Map<st
         continue;
       }
       const runtime = safe(ctx, "isRuntime", () => adapter.isRuntime?.(asset) ?? false, false);
-      const file = tree.add({ path: layout.script(url), content: deminifySafe(ctx, asset.body, url), kind: "script", renamable: true, library: runtime });
+      const file = tree.add({ path: layout.script(url), content: deminifySafe(ctx, compiled.body, url), kind: "script", renamable: true, library: runtime });
       out.entries.push({ ...base, localPath: file.path, status: "ok", via: "deminify", ...parse });
     } catch (err) {
       ctx.report.error({ stage: "unpack", url, message: errorMessage(err) });
@@ -1499,6 +1520,7 @@ function coverageReport(
   tree: OutputTree,
   entries: FileEntry[],
   missingModules: Coverage["missingModules"],
+  maps: ReadonlyMap<string, SourceMapResult>,
   scope: string,
   knownStrings: Set<string>,
   libraryFunctions: Map<string, string>,
@@ -1550,7 +1572,12 @@ function coverageReport(
   const unfetchedChunkIds = safe(ctx, "coverage", () => adapter.coverage?.(discover).unfetchedChunkIds ?? [], []);
   const failedResources = entries.filter((e) => e.status === "failed" && e.type !== "document").map((e) => e.url);
   const unrecoveredChunks = [...new Set(entries.filter((e) => e.parse === "partial" || e.parse === "raw").map((e) => e.url))];
-  const incomplete = unrecoveredChunks.length + unresolvedLoaders.length + missingModules.length + unfetchedChunkIds.length + seenButNotLoaded.length + failedResources.length > 0;
+  const sourceMapGaps = [...maps.values()].filter((map) => map.missingContent.length).map((map) => ({
+    assetUrl: map.assetUrl,
+    mapUrl: map.mapUrl,
+    missingSources: map.missingContent,
+  })).sort((a, b) => a.assetUrl.localeCompare(b.assetUrl));
+  const incomplete = unrecoveredChunks.length + unresolvedLoaders.length + missingModules.length + unfetchedChunkIds.length + seenButNotLoaded.length + failedResources.length + sourceMapGaps.length > 0;
   return {
     status: incomplete ? "possibly-incomplete" : "complete",
     unresolvedLoaders,
@@ -1560,6 +1587,7 @@ function coverageReport(
     seenButNotLoaded,
     failedResources,
     unrecoveredChunks,
+    ...(sourceMapGaps.length ? { sourceMapGaps } : {}),
     ...(backendRequests.size ? { backendRequests: [...backendRequests.values()] } : {}),
   };
 }

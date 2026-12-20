@@ -177,6 +177,7 @@ export interface Coverage {
   seenButNotLoaded: Array<{ url: string; file: string; line: number }>;
   failedResources: string[];
   unrecoveredChunks: string[];
+  sourceMapGaps?: Array<{ assetUrl: string; mapUrl: string; missingSources: string[] }>;
   backendRequests?: Array<{ url: string; file: string; line: number }>;
 }
 
@@ -203,6 +204,7 @@ export interface FileEntry {
   status: "ok" | "failed" | "skipped" | "duplicate";
   via?: "sourcemap" | "unpack" | "deminify" | "copy";
   initiator?: string;
+  /** Map provenance; present even when `via` indicates recovery from the compiled asset. */
   sourceMap?: string;
   modules?: string[];
   standalone?: StandaloneResult;

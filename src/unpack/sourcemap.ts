@@ -1,5 +1,6 @@
 import { AnyMap, type SourceMapInput } from "@jridgewell/trace-mapping";
 import type { Asset, SourceFile, SourceMapResult } from "../types.ts";
+import { parseProgram } from "./ast.ts";
 
 const JS_MAP_COMMENT = /\/\/[#@]\s*sourceMappingURL=([^\s'"]+)\s*$/;
 const CSS_MAP_COMMENT = /\/\*[#@]\s*sourceMappingURL=([^\s*]+)\s*\*\/\s*$/;
@@ -57,6 +58,21 @@ export function decodeDataUrl(url: string): string | null {
   }
 }
 
+export function removeSourceMapDirectives(code: string): string {
+  if (!code.includes("sourceMappingURL")) return code;
+  try {
+    const comments = parseProgram(code).comments ?? [];
+    for (const comment of comments.slice().reverse()) {
+      if (comment.start == null || comment.end == null || !/^[#@]\s*sourceMappingURL=/.test(comment.value)) continue;
+      const gap = code.slice(comment.start, comment.end).replace(/[^\r\n]/g, " ");
+      code = code.slice(0, comment.start) + gap + code.slice(comment.end);
+    }
+  } catch {
+    // Keep unparsed scripts unchanged rather than altering a string that looks like a directive.
+  }
+  return code;
+}
+
 const XSSI_PREFIX = /^\)\]\}'?\n/;
 
 export function looksLikeSourceMap(text: string): boolean {
@@ -79,7 +95,7 @@ export function unpackSourceMap(
   map.sources.forEach((original, index) => {
     const name = original ?? map.resolvedSources[index] ?? `source-${index}`;
     const content = map.sourcesContent?.[index];
-    if (content == null) {
+    if (typeof content !== "string") {
       missingContent.push(name);
       return;
     }

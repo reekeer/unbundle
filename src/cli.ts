@@ -124,7 +124,7 @@ async function main(): Promise<number> {
         "coverage",
         coverage.status === "complete"
           ? "complete"
-          : `possibly incomplete: ${coverage.unresolvedLoaders.length} unknown loaders, ${new Set(coverage.missingModules.map((m) => m.missingId)).size} unrecovered module IDs (${coverage.missingModules.length} references), ${coverage.unrecoveredChunks.length} partially unpacked chunks, ${unloaded} unloaded (.unbundle/manifest.json#coverage)`,
+          : `possibly incomplete: ${coverage.unresolvedLoaders.length} unknown loaders, ${new Set(coverage.missingModules.map((m) => m.missingId)).size} unrecovered module IDs (${coverage.missingModules.length} references), ${coverage.unrecoveredChunks.length} partially unpacked chunks, ${unloaded} unloaded${coverage.sourceMapGaps?.length ? `, ${count(s.sourceMaps.missingContent, "missing source map entry", "missing source map entries")}` : ""} (.unbundle/manifest.json#coverage)`,
       ],
       ["time", `${(s.durationMs / 1000).toFixed(1)}s`],
       ["output", outDir],
