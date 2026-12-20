@@ -961,14 +961,14 @@ export function publishReadableExports(tree: OutputTree, packageExport?: Package
     }
     source.ast.program.body = body.filter((stmt) => !t.isExportNamedDeclaration(stmt) || stmt.declaration || stmt.specifiers.length > 0);
     if (/(^|\/)(node_modules|vendor)\//.test(path)) {
-      const names = exportedNames(source.ast.program.body);
       for (const stmt of source.ast.program.body) {
         if (!t.isExportNamedDeclaration(stmt) || stmt.source) continue;
         for (const spec of stmt.specifiers) {
           if (!t.isExportSpecifier(spec) || !t.isIdentifier(spec.exported)) continue;
           const alias = spec.exported.name;
           const local = spec.local.name;
-          if (alias !== local && names.has(local) && (mangledIn(path, local) || local.length <= 3) && isReadable(alias) && !own.has(local)) own.set(local, alias);
+          // A public name can also be the spelling of an unrelated local binding.
+          if (alias !== local && exported.get(local) === local && (mangledIn(path, local) || local.length <= 3) && isReadable(alias) && !own.has(local)) own.set(local, alias);
         }
       }
     }
