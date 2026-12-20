@@ -38,6 +38,7 @@ import { readablePage } from "./refine/html.ts";
 import { reconcileStreaming } from "./standalone/extractors/next-rsc.ts";
 import { autoWorkers, refineAll } from "./refine/worker.ts";
 import { angularSourceCode } from "./refine/angular.ts";
+import { splitAngularEntry } from "./refine/angular-entry.ts";
 import { ModuleGraph } from "./refine/module-graph.ts";
 import { learnFingerprints } from "./refine/learn.ts";
 import type { Asset, AssetRef, BundlerAdapter, ChunkEnv, Coverage, DiscoverContext, FileEntry, Issue, LoaderFinding, Manifest, ModuleRecord, Options, Page, Quality, SourceMapResult, StylesOutput } from "./types.ts";
@@ -230,6 +231,12 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
       file.content = angularSourceCode(file.content, graph.angularImports(file.path), report, (name) => graph.projectionSelectors(file.path, name)) ?? file.content;
     } catch (err) {
       report(errorMessage(err));
+    }
+  }
+  if (adapter.name === "angular") {
+    const split = safe(ctx, "angular entry", () => splitAngularEntry(tree), null);
+    if (split) for (const mod of modules) if (mod.localPath === split.entry) {
+      mod.parts = [...new Set([...(mod.parts ?? [split.entry]), split.component, split.runtime])];
     }
   }
   const files = [...entries, ...unpacked.entries].sort((a, b) => a.url.localeCompare(b.url));

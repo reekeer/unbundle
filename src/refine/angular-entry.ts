@@ -1,0 +1,162 @@
+import generate from "@babel/generator";
+import { posix } from "node:path";
+import { relativeImport, type OutputTree } from "../output.ts";
+import { literalKey, parseForFile, t, traverse, type NodePath } from "../unpack/ast.ts";
+
+function importedName(program: NodePath<t.Program>, local: string, source: string): string | null {
+  const binding = program.scope.getOwnBinding(local);
+  const spec = binding?.path.node;
+  const declaration = binding?.path.parent;
+  return t.isImportSpecifier(spec) && t.isImportDeclaration(declaration) && declaration.source.value === source ? literalKey(spec.imported) : null;
+}
+
+function angularBootstrap(program: NodePath<t.Program>, call: t.CallExpression): boolean {
+  if (!t.isIdentifier(call.callee)) return false;
+  if (importedName(program, call.callee.name, "@angular/platform-browser") === "bootstrapApplication") return true;
+  if (call.callee.name !== "bootstrapApplication") return false;
+  const binding = program.scope.getOwnBinding(call.callee.name);
+  return !!binding?.constant && t.isFunctionDeclaration(binding.path.node) && binding.path.node.body.body.some((stmt) => {
+    const invocation = t.isReturnStatement(stmt) ? stmt.argument : null;
+    return t.isCallExpression(invocation) && t.isIdentifier(invocation.callee) && importedName(program, invocation.callee.name, "@angular/core") === "ɵinternalCreateApplication";
+  });
+}
+
+function rootComponent(program: NodePath<t.Program>, declaration: t.ClassDeclaration): boolean {
+  if (!declaration.id || declaration.decorators?.length !== 1) return false;
+  const call = declaration.decorators[0]!.expression;
+  if (!t.isCallExpression(call) || !t.isIdentifier(call.callee) || importedName(program, call.callee.name, "@angular/core") !== "Component") return false;
+  const metadata = call.arguments[0];
+  return t.isObjectExpression(metadata) && metadata.properties.some((prop) => t.isObjectProperty(prop) && literalKey(prop.key) === "selector" && t.isStringLiteral(prop.value, { value: "app-root" }));
+}
+
+function pathSource(from: string, source: string): string | null {
+  const path = source.replace(/[?#].*$/, "");
+  if (path.startsWith("@/") || path.startsWith("~/")) return posix.join("src", path.slice(2));
+  if (path.startsWith("@vendor/")) return posix.join("vendor", path.slice(8));
+  if (path.startsWith("~~/")) return posix.normalize(path.slice(3));
+  if (path.startsWith("/")) return posix.normalize(path.slice(1));
+  return /^\.{1,2}\//.test(path) ? posix.normalize(posix.join(posix.dirname(from), path)) : null;
+}
+
+function includesEntryReference(tree: OutputTree, entry: string): boolean {
+  const stem = entry.slice(0, -posix.extname(entry).length).toLowerCase();
+  const refersToEntry = (path: string, value: string) => {
+    const source = pathSource(path, value);
+    if (!source) return false;
+    return source.toLowerCase().replace(/\.[cm]?[jt]sx?$/, "") === stem;
+  };
+  for (const file of tree.all()) {
+    if (file.path === entry || (file.kind !== "module" && file.kind !== "script" && file.kind !== "source") || !/\.[cm]?[jt]sx?$/.test(file.path)) continue;
+    if (!/\b(?:import|export|require)\b/.test(file.content)) continue;
+    let found = false;
+    try {
+      t.traverseFast(parseForFile(file.path, file.content), (node) => {
+        const source = t.isImportDeclaration(node) || t.isExportNamedDeclaration(node) || t.isExportAllDeclaration(node) || t.isImportExpression(node) ? node.source
+          : t.isCallExpression(node) && (t.isImport(node.callee) || t.isIdentifier(node.callee, { name: "require" })) ? node.arguments[0] : null;
+        if (t.isStringLiteral(source) && refersToEntry(file.path, source.value)) found = true;
+      });
+    } catch { return true; }
+    if (found) return true;
+  }
+  return false;
+}
+
+function importsFor(imports: t.ImportDeclaration[], from: string, to: string, names: ReadonlySet<string>, liveImports?: ReadonlySet<t.ImportDeclaration>): t.ImportDeclaration[] {
+  return imports.flatMap((original) => {
+    const clone = t.cloneNode(original, true);
+    clone.specifiers = clone.specifiers.filter((spec) => names.has(spec.local.name));
+    if (!clone.specifiers.length && !liveImports?.has(original)) return [];
+    if (/^\.{1,2}\//.test(clone.source.value)) clone.source = t.stringLiteral(relativeImport(to, posix.normalize(posix.join(posix.dirname(from), clone.source.value))));
+    return [clone];
+  });
+}
+
+// Keep the runtime initializer in its original order, and import the same values into the app.
+// A direct component-to-entry import would instead read bundled directives before they exist.
+export function splitAngularEntry(tree: OutputTree): { entry: string; component: string; runtime: string } | null {
+  const files = tree.all();
+  const file = files.find((f) => f.kind === "module" && !f.library && /^src\/main\.[jt]s$/.test(f.path));
+  if (!file) return null;
+  const entry = file.path;
+  const ext = posix.extname(entry);
+  const component = `src/app/app.component${ext}`;
+  const runtime = `src/_chunks/angular-runtime${ext}`;
+  if (files.some((f) => [component, runtime].some((path) => {
+    const current = f.path.toLowerCase();
+    return current === path || current.startsWith(`${path}/`) || path.startsWith(`${current}/`);
+  }))) return null;
+  const ast = parseForFile(entry, file.content);
+  const errors = (ast as t.File & { errors?: Error[] }).errors ?? [];
+  if (errors.length || ast.program.directives.length || ast.program.interpreter) return null;
+  let program: NodePath<t.Program> | undefined;
+  traverse(ast, { Program(path) { program = path; path.stop(); } });
+  if (!program) return null;
+  const body = ast.program.body;
+  const declaration = body.at(-2);
+  const bootstrap = body.at(-1);
+  if (!t.isClassDeclaration(declaration) || !declaration.id || !rootComponent(program, declaration) || !t.isExpressionStatement(bootstrap)) return null;
+  const expression = bootstrap.expression;
+  const call = t.isCallExpression(expression) && t.isMemberExpression(expression.callee) && !expression.callee.computed && t.isIdentifier(expression.callee.property, { name: "catch" }) ? expression.callee.object : expression;
+  if (!t.isCallExpression(call) || !angularBootstrap(program, call) || !t.isIdentifier(call.arguments[0], { name: declaration.id.name })) return null;
+  const prefix = body.slice(0, -2);
+  const imports = prefix.filter((stmt): stmt is t.ImportDeclaration => t.isImportDeclaration(stmt));
+  const runtimeBody = prefix.slice(imports.length);
+  if (!runtimeBody.length || prefix.some((stmt, i) => t.isExportDeclaration(stmt) || (i >= imports.length && t.isImportDeclaration(stmt)))) return null;
+  const root = program.scope.getOwnBinding(declaration.id.name);
+  if (!root?.constant || root.referencePaths.some((ref) => ref.node !== call.arguments[0] && !ref.findParent((p) => p.node === declaration))) return null;
+
+  let unsafe = false;
+  let nameOccupied = false;
+  traverse(ast, {
+    enter(path) {
+      const node = path.node;
+      if (t.isIdentifier(node, { name: "AppComponent" })) nameOccupied = true;
+      if (t.isMetaProperty(node) || node.type.startsWith("TS") || t.isImportExpression(node) ||
+          ((t.isAwaitExpression(node) || (t.isForOfStatement(node) && node.await)) && !path.getFunctionParent()) ||
+          (t.isCallExpression(node) && (t.isImport(node.callee) || t.isIdentifier(node.callee, { name: "eval" }) || t.isIdentifier(node.callee, { name: "require" })))) unsafe = true;
+    },
+  });
+  if (unsafe || (declaration.id.name !== "AppComponent" && nameOccupied) || includesEntryReference(tree, entry)) return null;
+
+  const dependencies = (statement: t.Statement) => {
+    const external = new Set<string>();
+    const local = new Set<string>();
+    const contains = (path: NodePath) => !!path.findParent((p) => p.node === statement);
+    for (const [name, binding] of Object.entries(program!.scope.bindings)) {
+      if (binding === root) continue;
+      if (binding.constantViolations.some(contains)) return null;
+      if (binding.referencePaths.some(contains)) (binding.kind === "module" ? external : local).add(name);
+    }
+    return { external, local };
+  };
+  const appUses = dependencies(declaration);
+  const bootUses = dependencies(bootstrap);
+  if (!appUses || !bootUses) return null;
+  // Export a readable alias without changing the class name observable at runtime.
+  const rootExport = t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(declaration.id.name), t.identifier("AppComponent"))]);
+  call.arguments[0] = t.identifier("AppComponent");
+  const from = (fileName: string, target: string, names: ReadonlySet<string>) => t.importDeclaration([...names].map((name) => t.importSpecifier(t.identifier(name), t.identifier(name))), t.stringLiteral(relativeImport(fileName, target.replace(/\.ts$/, ""))));
+  const runtimeExports = [...new Set([...appUses.local, ...bootUses.local])].map((name) => t.exportSpecifier(t.identifier(name), t.identifier(name)));
+  const runtimeStatements = new Set<t.Node>(runtimeBody);
+  const runtimeUses = new Set<string>();
+  const liveImports = new Set<t.ImportDeclaration>();
+  for (const original of imports) {
+    if (original.importKind === "type") continue;
+    if (!original.specifiers.length) liveImports.add(original);
+    for (const spec of original.specifiers) {
+      if (t.isImportSpecifier(spec) && spec.importKind === "type") continue;
+      const refs = program.scope.getOwnBinding(spec.local.name)?.referencePaths ?? [];
+      if (ext === ".js" || refs.length) liveImports.add(original);
+      if (refs.some((ref) => ref.findParent((p) => runtimeStatements.has(p.node)))) runtimeUses.add(spec.local.name);
+    }
+  }
+  const rewritten = (statements: t.Statement[]) => generate(t.file(t.program(statements)), { comments: true, jsescOption: { minimal: true }, decoratorsBeforeExport: true }).code;
+  // Retain original module evaluation order even when TS would now erase moved named bindings.
+  const runtimeCode = rewritten([...importsFor(imports, entry, runtime, runtimeUses, liveImports), ...runtimeBody, t.exportNamedDeclaration(null, runtimeExports)]);
+  const componentCode = rewritten([...(appUses.local.size ? [from(component, runtime, appUses.local)] : []), ...importsFor(imports, entry, component, appUses.external), declaration, rootExport]);
+  const entryCode = rewritten([from(entry, runtime, bootUses.local), from(entry, component, new Set(["AppComponent"])), ...importsFor(imports, entry, entry, bootUses.external), bootstrap]);
+  tree.add({ ...file, path: runtime, content: runtimeCode });
+  tree.add({ ...file, path: component, content: componentCode });
+  file.content = entryCode;
+  return { entry, component, runtime };
+}
