@@ -2,6 +2,7 @@ import { posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "node-html-parser";
 import type { OutputTree } from "../output.ts";
+import { relocateViteMediaUrls, type ViteModuleOrigin } from "../refine/vite-media-urls.ts";
 import type { Asset, FileEntry, OutputFile, Page, Preview } from "../types.ts";
 
 const TEXT_RESOURCE = /^(?:application\/(?:javascript|json|manifest\+json)|text\/(?:javascript|css|plain)|image\/svg\+xml)(?:\s*;|$)/i;
@@ -80,7 +81,7 @@ function rebasePublicMedia(entry: OutputFile, page: Page, base: string, paths: M
   if (changed) entry.content = root.toString();
 }
 
-export async function writePreview(tree: OutputTree, pages: Page[], assets: Map<string, Asset>, files: FileEntry[], adapter: string | null, base = "/"): Promise<Preview> {
+export async function writePreview(tree: OutputTree, pages: Page[], assets: Map<string, Asset>, files: FileEntry[], adapter: string | null, base = "/", modules: readonly ViteModuleOrigin[] = []): Promise<Preview> {
   const start = pages[0]!;
   const origin = start.url.origin;
   const routes: Preview["routes"] = [];
@@ -91,6 +92,7 @@ export async function writePreview(tree: OutputTree, pages: Page[], assets: Map<
   const vite = !!(adapter === "vite" && entryHtml && /<script\s+type="module"\s+src="\/src\//.test(entryHtml.content));
   const publicMedia = vite ? recoverPublicMedia(tree, assets, origin, base) : new Map<string, string>();
   if (entryHtml) rebasePublicMedia(entryHtml, start, base, publicMedia);
+  if (vite) relocateViteMediaUrls(tree, modules, assets, publicMedia, origin);
   const originalScripts = [...assets.values()].filter((asset) => asset.ref.type === "script" || asset.ref.type === "module");
   const entries = new Map(files.filter((file) => file.status === "ok").map((file) => [file.url, file.localPath]));
   const sourceEntry = !adapter && originalScripts.length === 1 ? files.find((entry) => entry.url === originalScripts[0]!.ref.url && entry.via === "deminify" && entry.localPath && SCRIPT.test(entry.localPath))?.localPath : null;

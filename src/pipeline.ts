@@ -245,7 +245,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
     }
   }
   const files = [...entries, ...unpacked.entries].sort((a, b) => a.url.localeCompare(b.url));
-  const preview = await writePreview(tree, pages, assets, files, detection.adapter, projectBase);
+  const preview = await writePreview(tree, pages, assets, files, detection.adapter, projectBase, modules);
   log.start("8/9 format");
   await formatAll(ctx, tree);
   // Keep archived originals out of layout, rewrites, formatting and project discovery.
@@ -262,7 +262,8 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
   const own = tree.all().filter((f) => (f.kind === "module" || f.kind === "script" || f.kind === "page") && /\.(m?[jt]sx?|vue|svelte|astro|html)$/.test(f.path) && !/(^|\/)(vendor|node_modules)\//.test(f.path));
   const findings = [...scanned.flatMap((f) => scanCrypto(f.path, f.content)), ...own.flatMap((f) => scanServices(f.path, f.content))];
   for (const finding of findings.filter((f) => f.kind === "proof-of-work")) log.warn(`proof-of-work: ${finding.file}:${finding.line} (${finding.name})`);
-  const coverage = coverageReport(ctx, adapter, { pages, all: assets, fresh: [] }, tree, files, missing, maps, scope, libraryStrings(fingerprints), libraryFunctions);
+  const viteMedia = preview.mode === "vite" && preview.publicMedia ? new Set(preview.publicMedia.filter((path) => path.startsWith(projectBase)).map((path) => path.slice(projectBase.length))) : undefined;
+  const coverage = coverageReport(ctx, adapter, { pages, all: assets, fresh: [] }, tree, files, missing, maps, scope, libraryStrings(fingerprints), libraryFunctions, viteMedia);
   if (coverage.status === "possibly-incomplete") log.warn("some code may be missing, see .unbundle/manifest.json#coverage");
   const outDir = join(options.outDir, hostDir(start.url));
   const quality = measureQuality(ctx, tree, modules, files, libraryPackages);
@@ -1558,6 +1559,7 @@ function coverageReport(
   scope: string,
   knownStrings: Set<string>,
   libraryFunctions: Map<string, string>,
+  viteMedia?: ReadonlySet<string>,
 ): Coverage {
   const origin = discover.pages[0]!.url;
   const known = new Set<string>();
@@ -1577,7 +1579,7 @@ function coverageReport(
     if ((file.kind !== "module" && file.kind !== "script" && !backendSource) || file.path.includes("/_missing/")) continue;
     let scan: ReturnType<typeof scanLoaders>;
     try {
-      scan = scanLoaders(file.path, file.content);
+      scan = scanLoaders(file.path, file.content, viteMedia);
     } catch (err) {
       ctx.report.warn({ stage: "coverage", path: file.path, message: errorMessage(err) });
       continue;

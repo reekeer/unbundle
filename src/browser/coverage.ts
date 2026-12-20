@@ -27,6 +27,17 @@ function staticValue(node: t.Node | null | undefined): string | null {
   return null;
 }
 
+function importMetaMember(node: t.Node | null | undefined, property: string): boolean {
+  return t.isMemberExpression(node) && !node.computed && t.isIdentifier(node.property, { name: property }) &&
+    t.isMetaProperty(node.object) && node.object.meta.name === "import" && node.object.property.name === "meta";
+}
+
+function exportedViteMedia(node: t.Node | null | undefined, media: ReadonlySet<string>): boolean {
+  return t.isBinaryExpression(node, { operator: "+" }) && t.isStringLiteral(node.right) && media.has(node.right.value) &&
+    t.isMemberExpression(node.left) && !node.left.computed && t.isIdentifier(node.left.property, { name: "BASE_URL" }) &&
+    importMetaMember(node.left.object, "env");
+}
+
 function snippet(node: t.Node): string {
   const text = print(node).replace(/\s+/g, " ").trim();
   return text.length > 160 ? `${text.slice(0, 157)}...` : text;
@@ -51,7 +62,7 @@ function scriptElementBinding(path: NodePath, object: t.Node): boolean {
   return binding.constantViolations.some((v) => v.isAssignmentExpression() && isCreateScript(v.node.right));
 }
 
-export function scanLoaders(file: string, code: string): LoaderScan {
+export function scanLoaders(file: string, code: string, viteMedia?: ReadonlySet<string>): LoaderScan {
   const loaders: LoaderFinding[] = [];
   const urls: SeenUrl[] = [];
   const backend: SeenUrl[] = [];
@@ -135,7 +146,11 @@ export function scanLoaders(file: string, code: string): LoaderScan {
       const name = calleeName(callee);
       if ((name === "Worker" || name === "SharedWorker") && !isStatic(args[0]) && !isStaticUrl(args[0])) add("worker", path.node);
       else if (name === "Function" && args.length && !args.every((a) => isStatic(a))) add("eval", path.node);
-      else if (name === "URL" && t.isMetaProperty(t.isMemberExpression(args[1]) ? args[1].object : null) && !isStatic(args[0])) add("url-import-meta", path.node);
+      else if (name === "URL" && t.isMetaProperty(t.isMemberExpression(args[1]) ? args[1].object : null) && !isStatic(args[0])) {
+        const published = viteMedia && args.length === 2 && t.isIdentifier(callee, { name: "URL" }) && path.scope && !path.scope.getBinding("URL") &&
+          importMetaMember(args[1], "url") && exportedViteMedia(args[0], viteMedia);
+        if (!published) add("url-import-meta", path.node);
+      }
     },
     AssignmentExpression(path) {
       current = path;
