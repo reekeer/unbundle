@@ -73,12 +73,31 @@ function pathSource(from: string, source: string): string | null {
   return /^\.{1,2}\//.test(path) ? posix.normalize(posix.join(posix.dirname(from), path)) : null;
 }
 
+function staticSpecifier(node: t.Node | null | undefined): string | null {
+  if (t.isStringLiteral(node)) return node.value;
+  if (t.isTemplateLiteral(node) && node.expressions.length === 0) return node.quasis[0]?.value.cooked ?? null;
+  return null;
+}
+
+function isEntryPath(path: string, entry: string): boolean {
+  const stem = (p: string) => p.toLowerCase().replace(/\.[cm]?[jt]sx?$/, "");
+  return stem(path) === stem(entry);
+}
+
+function hasImportTarget(paths: Set<string>, target: string): boolean {
+  if (paths.has(target)) return true;
+  const ext = posix.extname(target);
+  const remap: Record<string, string[]> = { ".js": [".ts", ".tsx"], ".jsx": [".tsx"], ".mjs": [".mts"], ".cjs": [".cts"] };
+  if (remap[ext]) return remap[ext].some((suffix) => paths.has(target.slice(0, -ext.length) + suffix));
+  // Angular's common "./widget.component" is extensionless for module resolution.
+  return !/^\.(?:[cm]?ts|tsx|json|css|html)$/.test(ext) &&
+    [".ts", ".js", ".tsx", ".jsx", ".mts", ".mjs", "/index.ts", "/index.js"].some((suffix) => paths.has(target + suffix));
+}
+
 function includesEntryReference(tree: OutputTree, entry: string): boolean {
-  const stem = entry.slice(0, -posix.extname(entry).length).toLowerCase();
   const refersToEntry = (path: string, value: string) => {
     const source = pathSource(path, value);
-    if (!source) return false;
-    return source.toLowerCase().replace(/\.[cm]?[jt]sx?$/, "") === stem;
+    return !!source && isEntryPath(source, entry);
   };
   for (const file of tree.all()) {
     if (file.path === entry || (file.kind !== "module" && file.kind !== "script" && file.kind !== "source") || !/\.[cm]?[jt]sx?$/.test(file.path)) continue;
@@ -88,7 +107,8 @@ function includesEntryReference(tree: OutputTree, entry: string): boolean {
       t.traverseFast(parseForFile(file.path, file.content), (node) => {
         const source = t.isImportDeclaration(node) || t.isExportNamedDeclaration(node) || t.isExportAllDeclaration(node) || t.isImportExpression(node) ? node.source
           : t.isCallExpression(node) && (t.isImport(node.callee) || t.isIdentifier(node.callee, { name: "require" })) ? node.arguments[0] : null;
-        if (t.isStringLiteral(source) && refersToEntry(file.path, source.value)) found = true;
+        const value = staticSpecifier(source);
+        if (value !== null && refersToEntry(file.path, value)) found = true;
       });
     } catch { return true; }
     if (found) return true;
@@ -114,6 +134,7 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
   if (!file) return null;
   const entry = file.path;
   const ext = posix.extname(entry);
+  const paths = new Set(files.map((item) => item.path));
   const component = `src/app/app.component${ext}`;
   const runtime = `src/_chunks/angular-runtime${ext}`;
   if (files.some((f) => [component, runtime].some((path) => {
@@ -142,13 +163,34 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
 
   let unsafe = false;
   let nameOccupied = false;
+  const rebaseImports: Array<() => void> = [];
   traverse(ast, {
     enter(path) {
       const node = path.node;
       if (t.isIdentifier(node, { name: "AppComponent" })) nameOccupied = true;
-      if (t.isMetaProperty(node) || node.type.startsWith("TS") || t.isImportExpression(node) ||
+      if (t.isMetaProperty(node) || node.type.startsWith("TS") ||
           ((t.isAwaitExpression(node) || (t.isForOfStatement(node) && node.await)) && !path.getFunctionParent()) ||
-          (t.isCallExpression(node) && (t.isImport(node.callee) || t.isIdentifier(node.callee, { name: "eval" }) || t.isIdentifier(node.callee, { name: "require" })))) unsafe = true;
+          (t.isCallExpression(node) && (t.isIdentifier(node.callee, { name: "eval" }) || t.isIdentifier(node.callee, { name: "require" })))) unsafe = true;
+      const dynamic = t.isImportExpression(node) || (t.isCallExpression(node) && t.isImport(node.callee));
+      if (!dynamic) return;
+      const source = staticSpecifier(t.isImportExpression(node) ? node.source : node.arguments[0]);
+      const owner = path.getFunctionParent();
+      const invoked = owner?.parentPath?.isCallExpression() && owner.parentPath.node.callee === owner.node;
+      const attributes = t.isImportExpression(node) ? node.options != null : node.arguments.length !== 1;
+      const target = source && /^\.{1,2}\//.test(source) ? pathSource(entry, source) : null;
+      if (!source || !target || !hasImportTarget(paths, target) || !owner || invoked || attributes || isEntryPath(target, entry)) {
+        unsafe = true;
+        return;
+      }
+      const output = path.findParent((p) => p.node === declaration) ? component
+        : path.findParent((p) => p.node === bootstrap) ? entry : runtime;
+      if (output === entry) return;
+      const suffix = source.match(/[?#].*$/)?.[0] ?? "";
+      rebaseImports.push(() => {
+        const specifier = t.stringLiteral(relativeImport(output, target) + suffix);
+        if (t.isImportExpression(node)) node.source = specifier;
+        else node.arguments[0] = specifier;
+      });
     },
   });
   if (unsafe || (declaration.id.name !== "AppComponent" && nameOccupied) || includesEntryReference(tree, entry)) return null;
@@ -167,6 +209,7 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
   const appUses = dependencies(declaration);
   const bootUses = dependencies(bootstrap);
   if (!appUses || !bootUses) return null;
+  for (const rebase of rebaseImports) rebase();
   if (ext === ".ts") restoreBootstrapArity(program, call);
   // Export a readable alias without changing the class name observable at runtime.
   const rootExport = t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(declaration.id.name), t.identifier("AppComponent"))]);

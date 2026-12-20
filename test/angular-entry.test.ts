@@ -23,7 +23,7 @@ function project(mainCode = main, deps = 'globalThis.fixtureTrace.push("dependen
   return tree;
 }
 
-async function run(folder: string, tree: OutputTree) {
+async function run(folder: string, tree: OutputTree, triggerLazy = false) {
   await mkdir(folder, { recursive: true });
   await Bun.write(join(folder, "tsconfig.json"), '{"compilerOptions":{"experimentalDecorators":true}}');
   const packages = {
@@ -37,6 +37,7 @@ async function run(folder: string, tree: OutputTree) {
     "platform-browser": `globalThis.fixtureTrace.push("platform"); export async function bootstrapApplication(root, options) {
       globalThis.fixtureTrace.push("bootstrap:" + root.name);
       globalThis.fixtureResult = [root.metadata.template, root.metadata.imports[0] === options.providers[0], options.providers[0].dependency];
+      if (root.open) globalThis.fixtureOpen = async () => [await root.open(), await options.providers[0].open()];
     }`,
   };
   for (const [pkg, code] of Object.entries(packages)) {
@@ -50,7 +51,8 @@ async function run(folder: string, tree: OutputTree) {
     await mkdir(dirname(path), { recursive: true });
     await Bun.write(path, file.content);
   }
-  const result = Bun.spawnSync([process.execPath, "-e", 'globalThis.fixtureTrace=[]; await import("./src/main.ts"); console.log(JSON.stringify([globalThis.fixtureTrace, globalThis.fixtureResult]))'], { cwd: folder });
+  const lazy = triggerLazy ? "globalThis.fixtureResult.push(await globalThis.fixtureOpen());" : "";
+  const result = Bun.spawnSync([process.execPath, "-e", `globalThis.fixtureTrace=[]; await import("./src/main.ts"); ${lazy} console.log(JSON.stringify([globalThis.fixtureTrace, globalThis.fixtureResult]));`], { cwd: folder });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   return JSON.parse(result.stdout.toString());
 }
@@ -122,4 +124,51 @@ test("keeps the original Angular entry when a root reference would cross a cycle
   const escaped = project(escaping);
   expect(splitAngularEntry(escaped)).toBeNull();
   expect(escaped.all()[0]?.content).toBe(escaping);
+});
+
+test("rebases direct deferred imports in both Angular's root component and runtime providers", async () => {
+  const code = main.replace("const outlet = { dependency };", 'const outlet = { dependency, open: () => import(`./route-feature.component`).then((m) => m.value) };')
+    .replace("  static ready", '  static open() { return import("./view-feature").then((m) => m.value); }\n  static ready');
+  const seeded = () => {
+    const tree = project(code);
+    for (const name of ["route", "view"]) tree.add({
+      path: `src/${name}-feature${name === "route" ? ".component" : ""}.ts`, kind: "module", renamable: false,
+      content: `globalThis.fixtureTrace.push("${name}-feature"); export const value = "${name}";`,
+    });
+    return tree;
+  };
+  const dir = await mkdtemp(join(tmpdir(), "unbundle-angular-deferred-"));
+  try {
+    const tree = seeded();
+    const split = splitAngularEntry(tree)!;
+    expect(split).not.toBeNull();
+    const files = new Map(tree.all().map((file) => [file.path, file.content]));
+    expect(files.get(split.component)).toContain('import("../view-feature")');
+    expect(files.get(split.runtime)).toContain('import("../route-feature.component")');
+    expect(await run(join(dir, "after-start"), tree)).toEqual(await run(join(dir, "before-start"), seeded()));
+    const baseline = await run(join(dir, "before-open"), seeded(), true);
+    expect(await run(join(dir, "after-open"), tree, true)).toEqual(baseline);
+    expect(baseline[0].slice(0, 6)).toEqual(["core", "platform", "dependency", "runtime", "root-class", "decorator:ar"]);
+    expect(baseline[0].slice(-2).sort()).toEqual(["route-feature", "view-feature"]);
+    expect(baseline[1].at(-1)).toEqual(["view", "route"]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("keeps the original entry for computed, self-referential or eager imports", () => {
+  for (const extra of [
+    'const read = (path) => import(path);',
+    'const read = () => import(`./main`);',
+    'const read = () => import("./unknown-feature");',
+    'void import("./dependency");',
+    '(() => import("./dependency"))();',
+  ]) {
+    const code = main.replace("const outlet", `${extra}\nconst outlet`);
+    const tree = project(code);
+    expect(splitAngularEntry(tree)).toBeNull();
+    expect(tree.all()[0]?.content).toBe(code);
+  }
+  const inbound = project(main, 'export const open = () => import(`./main`); export const dependency = 4;');
+  expect(splitAngularEntry(inbound)).toBeNull();
 });
