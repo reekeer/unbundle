@@ -197,6 +197,12 @@ export interface Preview {
   replay?: string[];
 }
 
+export type SourceReadiness = { buildVerification: "not-run" } & (
+  | { status: "source-preview-configured"; entry: string }
+  | { status: "source-exported" }
+  | { status: "snapshot-only" }
+);
+
 export interface FileEntry {
   url: string;
   localPath: string | null;
@@ -257,6 +263,7 @@ export interface Manifest {
   recovery?: Issue[];
   learnedPackages?: Array<{ package: string; version: string }>;
   preview?: Preview;
+  sourceReadiness: SourceReadiness;
   findings: Array<{ kind: "crypto" | "proof-of-work" | "webcrypto" | "auth" | "captcha" | "mini-app"; name: string; file: string; line: number; detail: string }>;
   errors: Issue[];
   warnings: Issue[];

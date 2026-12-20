@@ -30,6 +30,7 @@ import { adoptPackageAliases, adoptVendorAliases, collapseReexportShims, dedupeE
 import { tidyScript, tidySfc } from "./refine/sfc.ts";
 import { aliasImports, detectTypeScript, projectLayout } from "./layout.ts";
 import { writeProjectFiles } from "./project.ts";
+import { projectReadiness } from "./project-readiness.ts";
 import { writePreview } from "./preview/write.ts";
 import { apiGroups, functionGroups, mergeModules } from "./refine/merge.ts";
 import { absorbLoneClient, absorbShared, nameStoreFiles } from "./refine/absorb.ts";
@@ -296,6 +297,7 @@ export async function run(options: Options, log: Logger, adapters?: BundlerAdapt
     coverage,
     recovery,
     preview,
+    sourceReadiness: projectReadiness(tree.all(), preview.mode),
     ...(options.learn ? { learnedPackages } : {}),
     findings,
     errors: ctx.report.errors,

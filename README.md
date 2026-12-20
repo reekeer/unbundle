@@ -135,6 +135,10 @@ The output opens in VS Code as a project: relative imports resolve, library code
   chunks (`unrecoveredChunks`), missing originals in source maps (`sourceMapGaps`),
   and failed resources;
 - `recovery`: syntax, local import and export problems, and unsupported Angular template instructions;
+- `sourceReadiness`: `source-preview-configured` names the recovered Vite entry used by the local launcher;
+  `source-exported` means code was written but no source preview is configured;
+  `snapshot-only` means no recovered project source files were found. Recovery does not run a build:
+  `buildVerification` is `not-run` even when a preview is configured;
 - `bundler.formats`: formats actually unpacked, alongside `bundler.framework` and its
   version when detected for Angular;
 - `findings`: hash and cipher implementations recognized by their constants (SHA-256, MD5,

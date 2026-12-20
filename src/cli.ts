@@ -3,6 +3,7 @@ import { parseArgs } from "node:util";
 import pkg from "../package.json" with { type: "json" };
 import { count, createLogger } from "./log.ts";
 import { run } from "./pipeline.ts";
+import { describeReadiness } from "./project-readiness.ts";
 import type { Options } from "./types.ts";
 
 const USAGE = `unbundle <url> [options]
@@ -119,6 +120,7 @@ async function main(): Promise<number> {
       ["source maps", `${s.sourceMaps.maps} (${s.sourceMaps.sources} files)`],
       ["strings", `${s.strings} (${s.endpoints} endpoints)`],
       ["issues", s.errors || s.warnings ? `${count(s.errors, "error")}, ${count(s.warnings, "warning")} (.unbundle/manifest.json#errors, #warnings)` : "none"],
+      ["source", describeReadiness(manifest.sourceReadiness)],
       ["recovery", manifest.recovery?.length ? `${count(manifest.recovery.length, "issue")} (.unbundle/manifest.json#recovery)` : "no issues reported"],
       [
         "coverage",
