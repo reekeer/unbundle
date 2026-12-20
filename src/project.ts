@@ -1,6 +1,6 @@
 import { parse } from "node-html-parser";
 import { posix, win32 } from "node:path";
-import type { OutputTree } from "./output.ts";
+import { relativeImport, type OutputTree } from "./output.ts";
 import type { OutputFile } from "./types.ts";
 import { literalKey, parseProgram, print, t, traverse } from "./unpack/ast.ts";
 import { reactNamespaceCode } from "./refine/cleanup.ts";
@@ -341,7 +341,7 @@ export function writeProjectFiles(tree: OutputTree, info: ProjectInfo): string[]
     const base = info.base && info.base !== "/" ? info.base : null;
     const config = ['import { fileURLToPath } from "node:url";', 'import { defineConfig } from "vite";', ...plugins.map(([name, pkg]) => `import ${name} from "${pkg}";`), "", "export default defineConfig({", ...(base ? [`  base: ${JSON.stringify(base)},`] : []), `  plugins: [${plugins.map(([name]) => `${name}()`).join(", ")}],`, "  resolve: {", '    alias: { "@": fileURLToPath(new URL("./src", import.meta.url)), "@vendor": fileURLToPath(new URL("./vendor", import.meta.url)) },', "  },", "});", ""].join("\n");
     const main = viteMain;
-    const sheets = files.filter((f) => f.kind === "style" && /^src\/assets\/css\/[^/]+\.css$/.test(f.path)).map((f) => `./${f.path.slice(4)}`);
+    const sheets = main ? files.filter((f) => f.kind === "style" && /^src\/assets\/css\/[^/]+\.css$/.test(f.path)).map((f) => relativeImport(main.path, f.path)) : [];
     if (main && sheets.length && !/import\s*["'][^"']+\.css["']/.test(main.content)) {
       const lines = main.content.split("\n");
       let at = 0;

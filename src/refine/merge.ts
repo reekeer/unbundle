@@ -1,7 +1,7 @@
 import { posix } from "node:path";
 import type { OutputTree } from "../output.ts";
 import type { OutputFile } from "../types.ts";
-import { parseProgram, print, t, traverse, type NodePath } from "../unpack/ast.ts";
+import { parseForFile, parseProgram, print, t, traverse, type NodePath } from "../unpack/ast.ts";
 
 const SUFFIXES = ["", ".js", ".ts", ".jsx", ".tsx", ".mjs", "/index.js", "/index.ts"];
 const CODE = /\.(m?[jt]sx?|vue)$/;
@@ -57,9 +57,47 @@ function topLevelNames(body: t.Statement[]): Set<string> {
   return names;
 }
 
+function lazyBoundaries(tree: OutputTree, resolve: ReturnType<typeof resolver>): Set<string> {
+  const protectedPaths = new Set<string>();
+  const staticDeps = new Map<string, string[]>();
+  const lazyEntries = new Set<string>();
+  for (const file of tree.all()) {
+    if ((file.kind !== "module" && file.kind !== "script" && file.kind !== "source") || !CODE.test(file.path) || !/\b(?:import|export)\b/.test(file.content)) continue;
+    const code = file.path.endsWith(".vue") ? /<script\b[^>]*>([\s\S]*?)<\/script>/.exec(file.content)?.[1] : file.content;
+    if (!code) continue;
+    try {
+      const ast = parseForFile(file.path, code);
+      const imports = ast.program.body.flatMap((stmt) => {
+        const source = t.isImportDeclaration(stmt) || t.isExportNamedDeclaration(stmt) || t.isExportAllDeclaration(stmt) ? stmt.source : null;
+        const target = source && resolve(file.path, source.value);
+        return target ? [target] : [];
+      });
+      if (imports.length) staticDeps.set(file.path, imports);
+      t.traverseFast(ast.program, (node) => {
+        const source = t.isImportExpression(node) ? node.source : t.isCallExpression(node) && t.isImport(node.callee) ? node.arguments[0] : null;
+        if (!source) return;
+        protectedPaths.add(file.path);
+        const value = t.isStringLiteral(source) ? source.value : t.isTemplateLiteral(source) && !source.expressions.length ? source.quasis[0]?.value.cooked : null;
+        const target = value && resolve(file.path, value);
+        if (target) lazyEntries.add(target);
+      });
+    } catch { /* an unparseable module is not a proven dependency */ }
+  }
+  // An entry reached through import() and its static dependency graph may not run on startup.
+  for (const path of lazyEntries) {
+    protectedPaths.add(path);
+    for (const dep of staticDeps.get(path) ?? []) lazyEntries.add(dep);
+  }
+  return protectedPaths;
+}
+
 export function mergeModules(tree: OutputTree, groups: Map<string, string[]>): Map<string, string> {
-  const resolve = resolver(tree);
   const moved = new Map<string, string>();
+  if (!groups.size) return moved;
+  const resolve = resolver(tree);
+  const boundaries = lazyBoundaries(tree, resolve);
+  groups = new Map([...groups].filter(([target, members]) => !boundaries.has(target) && !members.some((member) => boundaries.has(member))));
+  if (!groups.size) return moved;
   for (const [target, members] of groups) for (const member of members) moved.set(member, target);
   const byPath = new Map(tree.all().map((f) => [f.path, f]));
   const exportRenames = new Map<string, Map<string, string>>();
