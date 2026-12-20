@@ -2,6 +2,7 @@ import generate from "@babel/generator";
 import { posix } from "node:path";
 import { relativeImport, type OutputTree } from "../output.ts";
 import { literalKey, parseForFile, t, traverse, type NodePath } from "../unpack/ast.ts";
+import { restoreAngularRuntimeTypes } from "./angular-runtime-types.ts";
 
 function importedName(program: NodePath<t.Program>, local: string, source: string): string | null {
   const binding = program.scope.getOwnBinding(local);
@@ -247,6 +248,7 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
   if (ext === ".ts") {
     restoreArity(program, call);
     restoreRuntimeArity(ast, program, runtimeStatements);
+    restoreAngularRuntimeTypes(program, runtimeStatements);
   }
   // Export a readable alias without changing the class name observable at runtime.
   const rootExport = t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(declaration.id.name), t.identifier("AppComponent"))]);
