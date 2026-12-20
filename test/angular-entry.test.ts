@@ -23,38 +23,42 @@ function project(mainCode = main, deps = 'globalThis.fixtureTrace.push("dependen
   return tree;
 }
 
+async function run(folder: string, tree: OutputTree) {
+  await mkdir(folder, { recursive: true });
+  await Bun.write(join(folder, "tsconfig.json"), '{"compilerOptions":{"experimentalDecorators":true}}');
+  const packages = {
+    core: `globalThis.fixtureTrace.push("core"); export function Component(metadata) { return (target) => {
+      globalThis.fixtureTrace.push("decorator:" + target.name); target.metadata = metadata;
+    }; }
+    export async function ɵinternalCreateApplication({ root, providers, platformRef, arity }) {
+      globalThis.fixtureTrace.push("bootstrap:" + root.name);
+      globalThis.fixtureResult = [root.metadata.imports[0] === providers[0], platformRef, arity];
+    }`,
+    "platform-browser": `globalThis.fixtureTrace.push("platform"); export async function bootstrapApplication(root, options) {
+      globalThis.fixtureTrace.push("bootstrap:" + root.name);
+      globalThis.fixtureResult = [root.metadata.template, root.metadata.imports[0] === options.providers[0], options.providers[0].dependency];
+    }`,
+  };
+  for (const [pkg, code] of Object.entries(packages)) {
+    const path = join(folder, "node_modules/@angular", pkg);
+    await mkdir(path, { recursive: true });
+    await Bun.write(join(path, "package.json"), '{"type":"module","exports":"./index.js"}');
+    await Bun.write(join(path, "index.js"), code);
+  }
+  for (const file of tree.all()) {
+    const path = join(folder, file.path);
+    await mkdir(dirname(path), { recursive: true });
+    await Bun.write(path, file.content);
+  }
+  const result = Bun.spawnSync([process.execPath, "-e", 'globalThis.fixtureTrace=[]; await import("./src/main.ts"); console.log(JSON.stringify([globalThis.fixtureTrace, globalThis.fixtureResult]))'], { cwd: folder });
+  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+  return JSON.parse(result.stdout.toString());
+}
+
 test("isolates the root component without changing initialization order or directive identity", async () => {
   const dir = await mkdtemp(join(tmpdir(), "unbundle-angular-entry-"));
   try {
-    const run = async (label: string, tree: OutputTree) => {
-      const folder = join(dir, label);
-      await mkdir(folder, { recursive: true });
-      await Bun.write(join(folder, "tsconfig.json"), '{"compilerOptions":{"experimentalDecorators":true}}');
-      const packages = {
-        core: `globalThis.fixtureTrace.push("core"); export function Component(metadata) { return (target) => {
-          globalThis.fixtureTrace.push("decorator:" + target.name); target.metadata = metadata;
-        }; }`,
-        "platform-browser": `globalThis.fixtureTrace.push("platform"); export async function bootstrapApplication(root, options) {
-          globalThis.fixtureTrace.push("bootstrap:" + root.name);
-          globalThis.fixtureResult = [root.metadata.template, root.metadata.imports[0] === options.providers[0], options.providers[0].dependency];
-        }`,
-      };
-      for (const [pkg, code] of Object.entries(packages)) {
-        const path = join(folder, "node_modules/@angular", pkg);
-        await mkdir(path, { recursive: true });
-        await Bun.write(join(path, "package.json"), '{"type":"module","exports":"./index.js"}');
-        await Bun.write(join(path, "index.js"), code);
-      }
-      for (const file of tree.all()) {
-        const path = join(folder, file.path);
-        await mkdir(dirname(path), { recursive: true });
-        await Bun.write(path, file.content);
-      }
-      const result = Bun.spawnSync([process.execPath, "-e", 'globalThis.fixtureTrace=[]; await import("./src/main.ts"); console.log(JSON.stringify([globalThis.fixtureTrace, globalThis.fixtureResult]))'], { cwd: folder });
-      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-      return JSON.parse(result.stdout.toString());
-    };
-    const original = await run("original", project());
+    const original = await run(join(dir, "original"), project());
     const tree = project();
     const split = splitAngularEntry(tree);
     expect(split).toEqual({ entry: "src/main.ts", component: "src/app/app.component.ts", runtime: "src/_chunks/angular-runtime.ts" });
@@ -63,10 +67,50 @@ test("isolates the root component without changing initialization order or direc
     expect(files.get(split!.entry)).not.toContain('fixtureTrace.push("runtime")');
     expect(files.get(split!.component)).toContain("export { ar as AppComponent }");
     expect(files.get(split!.runtime)).toContain('from "../dependency"');
-    expect(await run("split", tree)).toEqual(original);
+    expect(await run(join(dir, "split"), tree)).toEqual(original);
     expect(original).toEqual([["core", "platform", "dependency", "runtime", "root-class", "decorator:ar", "bootstrap:ar"], ["<main>root</main>", true, 4]]);
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+const localBootstrap = main.replace('import { bootstrapApplication } from "@angular/platform-browser";\n', 'import { ɵinternalCreateApplication } from "@angular/core";\n')
+  .replace("@Component(", `function createProvidersConfig(options, forwardedContext) {
+  return { providers: options.providers, platformRef: forwardedContext?.platformRef };
+}
+async function bootstrapApplication(root, options, context) {
+  return ɵinternalCreateApplication({ root, ...createProvidersConfig(options, context), arity: bootstrapApplication.length });
+}
+@Component(`);
+
+test("recovers an evidenced optional local bootstrap parameter without changing its runtime arity", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unbundle-angular-arity-"));
+  try {
+    const original = await run(join(dir, "original"), project(localBootstrap));
+    const tree = project(localBootstrap);
+    const split = splitAngularEntry(tree);
+    expect(split).not.toBeNull();
+    const runtime = tree.all().find((file) => file.path === split!.runtime)?.content;
+    expect(runtime).toContain("function bootstrapApplication(root, options, context?)");
+    expect(runtime).toContain("function createProvidersConfig(options, forwardedContext)");
+    expect(await run(join(dir, "split"), tree)).toEqual(original);
+    expect(original).toEqual([["core", "dependency", "runtime", "root-class", "decorator:ar", "bootstrap:ar"], [true, null, 3]]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("does not type a local bootstrap parameter as optional when its omission is not proven", () => {
+  for (const code of [
+    localBootstrap.replace("forwardedContext?.platformRef", "forwardedContext.platformRef"),
+    localBootstrap.replace("forwardedContext?.platformRef", "forwardedContext?.platformRef ?? arguments[1].platformRef"),
+    localBootstrap.replace("createProvidersConfig(options, context)", "createProvidersConfig(...options, context)"),
+    localBootstrap.replace("createProvidersConfig(options, context)", "createProvidersConfig(options, differentContext(context))"),
+  ]) {
+    const tree = project(code);
+    const split = splitAngularEntry(tree);
+    expect(split).not.toBeNull();
+    expect(tree.all().find((file) => file.path === split!.runtime)?.content).toContain("function bootstrapApplication(root, options, context)");
   }
 });
 

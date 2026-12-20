@@ -21,6 +21,41 @@ function angularBootstrap(program: NodePath<t.Program>, call: t.CallExpression):
   });
 }
 
+function acceptsMissingParameter(fn: NodePath<t.FunctionDeclaration>, index: number, allowForwarding: boolean): boolean {
+  const parameter = fn.node.params[index];
+  if (!t.isIdentifier(parameter)) return false;
+  const binding = fn.scope.getOwnBinding(parameter.name);
+  if (!binding?.constant || binding.identifier !== parameter || !binding.referencePaths.length) return false;
+  // An implicit arguments read can also observe the omitted value. Do not infer in that case.
+  let usesArguments = false;
+  fn.traverse({ ReferencedIdentifier(path) { if (path.node.name === "arguments") usesArguments = true; } });
+  return !usesArguments && binding.referencePaths.every((ref) => {
+    const parent = ref.parentPath!;
+    const node = parent.node;
+    if (t.isOptionalMemberExpression(node) && node.optional && node.object === ref.node) return true;
+    if (t.isOptionalCallExpression(node) && node.optional && node.callee === ref.node) return true;
+    // The local platform wrapper can transparently forward context to its provider-options helper.
+    if (!allowForwarding || ref.getFunctionParent() !== fn || !t.isCallExpression(node) || !t.isIdentifier(node.callee) || node.arguments.some((arg) => t.isSpreadElement(arg))) return false;
+    const forwarded = node.arguments.findIndex((argument) => argument === ref.node);
+    const target = parent.scope.getBinding(node.callee.name);
+    return forwarded >= 0 && !!target?.constant && target.scope === fn.scope.parent &&
+      target.path.isFunctionDeclaration() && acceptsMissingParameter(target.path, forwarded, false);
+  });
+}
+
+function restoreBootstrapArity(program: NodePath<t.Program>, call: t.CallExpression): void {
+  if (!t.isIdentifier(call.callee) || call.arguments.some((arg) => t.isSpreadElement(arg))) return;
+  const binding = program.scope.getOwnBinding(call.callee.name);
+  if (!binding?.constant || !binding.path.isFunctionDeclaration()) return;
+  const fn = binding.path;
+  for (let index = fn.node.params.length - 1; index >= call.arguments.length; index--) {
+    const parameter = fn.node.params[index];
+    if (!t.isIdentifier(parameter) || !acceptsMissingParameter(fn, index, true)) break;
+    // `?` is erased: unlike defaulting parameters or padding the call, it preserves JS arity.
+    parameter.optional = true;
+  }
+}
+
 function rootComponent(program: NodePath<t.Program>, declaration: t.ClassDeclaration): boolean {
   if (!declaration.id || declaration.decorators?.length !== 1) return false;
   const call = declaration.decorators[0]!.expression;
@@ -132,6 +167,7 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
   const appUses = dependencies(declaration);
   const bootUses = dependencies(bootstrap);
   if (!appUses || !bootUses) return null;
+  if (ext === ".ts") restoreBootstrapArity(program, call);
   // Export a readable alias without changing the class name observable at runtime.
   const rootExport = t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(declaration.id.name), t.identifier("AppComponent"))]);
   call.arguments[0] = t.identifier("AppComponent");
