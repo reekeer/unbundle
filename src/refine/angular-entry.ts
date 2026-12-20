@@ -21,6 +21,25 @@ function angularBootstrap(program: NodePath<t.Program>, call: t.CallExpression):
   });
 }
 
+function undefinedComparison(path: NodePath, parameter: string): "===" | "!==" | null {
+  if (!path.isBinaryExpression() || (path.node.operator !== "===" && path.node.operator !== "!==") ||
+    path.scope.hasBinding("undefined", { noGlobals: true })) return null;
+  const { left, right, operator } = path.node;
+  return t.isIdentifier(left, { name: parameter }) && t.isIdentifier(right, { name: "undefined" }) ||
+    t.isIdentifier(right, { name: parameter }) && t.isIdentifier(left, { name: "undefined" }) ? operator : null;
+}
+
+function usedWithUndefinedFallback(ref: NodePath, parameter: string, fn: NodePath<t.FunctionDeclaration>): boolean {
+  if (ref.parentPath && undefinedComparison(ref.parentPath, parameter)) return true;
+  let branch = ref;
+  for (let parent = branch.parentPath; parent && parent !== fn; branch = parent, parent = parent.parentPath) {
+    if (!parent.isLogicalExpression() || parent.node.right !== branch.node) continue;
+    const operator = undefinedComparison(parent.get("left"), parameter);
+    if (operator === "===" && parent.node.operator === "||" || operator === "!==" && parent.node.operator === "&&") return true;
+  }
+  return false;
+}
+
 function acceptsMissingParameter(fn: NodePath<t.FunctionDeclaration>, index: number, allowForwarding: boolean): boolean {
   const parameter = fn.node.params[index];
   if (!t.isIdentifier(parameter)) return false;
@@ -34,6 +53,7 @@ function acceptsMissingParameter(fn: NodePath<t.FunctionDeclaration>, index: num
     const node = parent.node;
     if (t.isOptionalMemberExpression(node) && node.optional && node.object === ref.node) return true;
     if (t.isOptionalCallExpression(node) && node.optional && node.callee === ref.node) return true;
+    if (usedWithUndefinedFallback(ref, parameter.name, fn)) return true;
     // The local platform wrapper can transparently forward context to its provider-options helper.
     if (!allowForwarding || ref.getFunctionParent() !== fn || !t.isCallExpression(node) || !t.isIdentifier(node.callee) || node.arguments.some((arg) => t.isSpreadElement(arg))) return false;
     const forwarded = node.arguments.findIndex((argument) => argument === ref.node);
@@ -43,7 +63,7 @@ function acceptsMissingParameter(fn: NodePath<t.FunctionDeclaration>, index: num
   });
 }
 
-function restoreBootstrapArity(program: NodePath<t.Program>, call: t.CallExpression): void {
+function restoreArity(program: NodePath<t.Program>, call: t.CallExpression): void {
   if (!t.isIdentifier(call.callee) || call.arguments.some((arg) => t.isSpreadElement(arg))) return;
   const binding = program.scope.getOwnBinding(call.callee.name);
   if (!binding?.constant || !binding.path.isFunctionDeclaration()) return;
@@ -54,6 +74,19 @@ function restoreBootstrapArity(program: NodePath<t.Program>, call: t.CallExpress
     // `?` is erased: unlike defaulting parameters or padding the call, it preserves JS arity.
     parameter.optional = true;
   }
+}
+
+function restoreRuntimeArity(ast: t.File, program: NodePath<t.Program>, statements: ReadonlySet<t.Node>): void {
+  traverse(ast, {
+    CallExpression(path) {
+      const { callee } = path.node;
+      if (!t.isIdentifier(callee) || !path.findParent((p) => statements.has(p.node))) return;
+      const binding = path.scope.getBinding(callee.name);
+      if (binding?.path.isFunctionDeclaration() && binding.scope === program.scope && statements.has(binding.path.node)) {
+        restoreArity(program, path.node);
+      }
+    },
+  });
 }
 
 function rootComponent(program: NodePath<t.Program>, declaration: t.ClassDeclaration): boolean {
@@ -210,13 +243,16 @@ export function splitAngularEntry(tree: OutputTree): { entry: string; component:
   const bootUses = dependencies(bootstrap);
   if (!appUses || !bootUses) return null;
   for (const rebase of rebaseImports) rebase();
-  if (ext === ".ts") restoreBootstrapArity(program, call);
+  const runtimeStatements = new Set<t.Node>(runtimeBody);
+  if (ext === ".ts") {
+    restoreArity(program, call);
+    restoreRuntimeArity(ast, program, runtimeStatements);
+  }
   // Export a readable alias without changing the class name observable at runtime.
   const rootExport = t.exportNamedDeclaration(null, [t.exportSpecifier(t.identifier(declaration.id.name), t.identifier("AppComponent"))]);
   call.arguments[0] = t.identifier("AppComponent");
   const from = (fileName: string, target: string, names: ReadonlySet<string>) => t.importDeclaration([...names].map((name) => t.importSpecifier(t.identifier(name), t.identifier(name))), t.stringLiteral(relativeImport(fileName, target.replace(/\.ts$/, ""))));
   const runtimeExports = [...new Set([...appUses.local, ...bootUses.local])].map((name) => t.exportSpecifier(t.identifier(name), t.identifier(name)));
-  const runtimeStatements = new Set<t.Node>(runtimeBody);
   const runtimeUses = new Set<string>();
   const liveImports = new Set<t.ImportDeclaration>();
   for (const original of imports) {

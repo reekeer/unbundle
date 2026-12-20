@@ -116,6 +116,51 @@ test("does not type a local bootstrap parameter as optional when its omission is
   }
 });
 
+const guardedRouter = main.replace("const outlet = { dependency };", `
+class OutletIdentity {
+  #id;
+  constructor(id) { this.#id = id; }
+  same(other) { return this.#id === other.#id; }
+}
+const named = new OutletIdentity("named");
+const primary = new OutletIdentity("primary");
+function containsNamed(outlets, excluded) {
+  return outlets.some((candidate) => excluded === undefined || !candidate.same(excluded));
+}
+function splitGroup(outlets, excluded) {
+  return containsNamed(outlets, excluded);
+}
+const outlet = { dependency: [dependency, splitGroup([named]), splitGroup([named], named), splitGroup([named], primary), splitGroup.length] };`);
+
+test("restores an omitted router helper argument only when forwarding reaches an explicit undefined guard", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "unbundle-angular-router-arity-"));
+  try {
+    const tree = project(guardedRouter);
+    const split = splitAngularEntry(tree)!;
+    expect(split).not.toBeNull();
+    const runtime = tree.all().find((file) => file.path === split.runtime)?.content;
+    expect(runtime).toContain("function splitGroup(outlets, excluded?)");
+    const before = await run(join(dir, "before"), project(guardedRouter));
+    expect(await run(join(dir, "after"), tree)).toEqual(before);
+    expect(before[1]).toEqual(["<main>root</main>", true, [4, true, false, true, 2]]);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("does not infer optionality from shadowed undefined, a reversed guard, or an unguarded reference", () => {
+  for (const code of [
+    guardedRouter.replace("const named =", 'const undefined = "custom";\nconst named ='),
+    guardedRouter.replace("excluded === undefined ||", "excluded === undefined &&"),
+    guardedRouter.replace("return outlets.some", "console.log(excluded.id); return outlets.some"),
+  ]) {
+    const tree = project(code);
+    const split = splitAngularEntry(tree)!;
+    expect(split).not.toBeNull();
+    expect(tree.all().find((file) => file.path === split.runtime)?.content).toContain("function splitGroup(outlets, excluded)");
+  }
+});
+
 test("keeps the original Angular entry when a root reference would cross a cycle or escape the split", () => {
   const inbound = project(main, 'import "./main"; export const dependency = 4;');
   expect(splitAngularEntry(inbound)).toBeNull();
