@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/@reekeer/unbundle)](https://www.npmjs.com/package/@reekeer/unbundle)
 [![Status](https://img.shields.io/badge/status-beta-orange)](#status)
 [![Bun](https://img.shields.io/badge/bun-%3E%3D1.4-black)](https://bun.sh/)
-[![License](https://img.shields.io/badge/license-MIT-green)](#license)
+[![License](https://img.shields.io/badge/license-MITNC--1.0-blue)](#license)
 [![CI](https://github.com/reekeer/unbundle/actions/workflows/release.yml/badge.svg)](https://github.com/reekeer/unbundle/actions/workflows/release.yml)
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Freekeer%2Funbundle.svg?type=shield)](https://app.fossa.com/projects/git%2Bgithub.com%2Freekeer%2Funbundle?ref=badge_shield)
 
@@ -276,7 +276,10 @@ also publishes the packed tarball to npm (trusted publishing) and to a GitHub re
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+The project-owned portions of this repository are licensed under [MITNC-1.0](LICENSE).
+This does not change the terms that apply to third-party components, dependencies,
+or recovered content. Earlier distributions remain under the licenses with which
+they were released.
 
 
 [![FOSSA Status](https://app.fossa.com/api/projects/git%2Bgithub.com%2Freekeer%2Funbundle.svg?type=large)](https://app.fossa.com/projects/git%2Bgithub.com%2Freekeer%2Funbundle?ref=badge_large)
