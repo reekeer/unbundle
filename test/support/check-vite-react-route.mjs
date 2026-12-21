@@ -1,16 +1,156 @@
-// Opt-in: bun test/support/check-vite-react-route.mjs /path/to/toolchain [chromium executable]
+// Opt-in: bun test/support/check-vite-react-route.mjs <toolchain> [chromium]
+// Packed: bun test/support/check-vite-react-route.mjs --packed <cli-node_modules> <toolchain> [chromium]
+// Minimal packed HAR smoke: bun test/support/check-vite-react-route.mjs --packed-smoke <cli-node_modules>
 // The toolchain must already have Vite 8.4.4, React + ReactDOM 19.2.4,
-// @vitejs/plugin-react, playwright-core, and a local Chromium. This never installs them.
+// @vitejs/plugin-react, playwright-core, and a local Chromium. Packed mode also
+// needs Node, npm, tar, and the CLI's preinstalled dependencies. No installs.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { read, removeRuns, runOn } from "./run.ts";
+import { basename, dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startFixtureServer } from "./server.ts";
 
-const [toolchain, executablePath] = process.argv.slice(2);
-if (!toolchain) throw new Error("Pass a preinstalled toolchain directory and, optionally, a Chromium executable.");
+const args = process.argv.slice(2);
+const smoke = args[0] === "--packed-smoke";
+const packed = smoke || args[0] === "--packed";
+if (packed) args.shift();
+const cliModules = packed ? args.shift() : undefined;
+const [toolchain, executablePath, ...extra] = args;
+if ((packed && !cliModules) || (smoke ? args.length !== 0 : !toolchain || extra.length)) {
+  throw new Error("Usage: bun test/support/check-vite-react-route.mjs [--packed <preinstalled-cli-node_modules>] <preinstalled-vite-toolchain> [chromium], or --packed-smoke <preinstalled-cli-node_modules>.");
+}
+const base = "/work/";
+const home = "ROUTE_HOME_724";
+const details = "ROUTE_DETAILS_385";
+const edited = "RECOVERED_EDIT_516";
+let offline = { ...process.env, npm_config_offline: "true" };
+const read = (folder, file) => Bun.file(join(folder, file)).text();
+
+function runChecked(command, cwd, env, label) {
+  const result = Bun.spawnSync(command, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+  assert.equal(result.exitCode, 0, [label, result.stdout.toString(), result.stderr.toString()].join("\n"));
+  return result.stdout.toString();
+}
+
+async function stagePackedCli(tmp) {
+  const binaries = Object.fromEntries(["node", "npm", "tar"].map((name) => {
+    const path = Bun.which(name);
+    if (!path) throw new Error("Packed route gate needs preinstalled " + name + " on PATH.");
+    return [name, path];
+  }));
+  const dependencies = await realpath(resolve(cliModules)).catch((cause) => {
+    throw new Error("Missing preinstalled Unbundle node_modules: " + cliModules, { cause });
+  });
+  const checkout = fileURLToPath(new URL("../../", import.meta.url));
+  const pkg = await Bun.file(join(checkout, "package.json")).json();
+  for (const name of Object.keys(pkg.dependencies)) {
+    assert.ok(await Bun.file(join(dependencies, name, "package.json")).exists(),
+      "missing preinstalled Unbundle dependency " + name + " in " + cliModules);
+  }
+  const artifacts = JSON.parse(runChecked(
+    [binaries.npm, "pack", "--offline", "--ignore-scripts", "--json", "--pack-destination", tmp],
+    checkout, { ...offline, npm_config_cache: join(tmp, "npm-cache") }, "local npm pack",
+  ));
+  assert.equal(artifacts.length, 1, "pack produced one archive");
+  const [artifact] = artifacts;
+  assert.equal(artifact.name, pkg.name);
+  assert.equal(artifact.version, pkg.version);
+  assert.equal(artifact.filename, basename(artifact.filename));
+  assert.ok(artifact.filename.endsWith(".tgz"));
+
+  const unpacked = join(tmp, "packed");
+  await mkdir(unpacked);
+  runChecked([binaries.tar, "--no-same-owner", "-xzf", join(tmp, artifact.filename), "-C", unpacked],
+    tmp, offline, "extract the local npm tarball");
+  const packageDir = await realpath(join(unpacked, "package"));
+  assert.equal(packageDir, join(await realpath(unpacked), "package"));
+  const packaged = await Bun.file(join(packageDir, "package.json")).json();
+  assert.equal(packaged.name, pkg.name);
+  assert.equal(packaged.version, pkg.version);
+  assert.deepEqual(packaged.dependencies, pkg.dependencies);
+  assert.equal(packaged.bin?.unbundle, "bin/unbundle.mjs");
+  for (const file of [packaged.bin.unbundle, "src/cli.ts", "fingerprints.sigdb", "icons.sigdb"]) {
+    const path = join(packageDir, file);
+    assert.equal(await realpath(path), path, file + " must come from the tarball");
+    assert.ok(await Bun.file(path).exists(), "tarball contains " + file);
+  }
+  await symlink(dependencies, join(packageDir, "node_modules"), "junction");
+
+  // Give the public Node launcher this already running Bun, never its npx
+  // fallback. The generated preview likewise cannot invoke an installer.
+  const programs = join(tmp, "offline-bin");
+  await mkdir(programs);
+  await symlink(await realpath(binaries.node), join(programs, "node"), "file");
+  await symlink(await realpath(process.execPath), join(programs, "bun"), "file");
+  offline = { ...offline, PATH: programs };
+  for (const name of ["NODE_PATH", "NODE_OPTIONS", "UNBUNDLE_FINGERPRINTS", "npm_execpath", "npm_config_user_agent"]) delete offline[name];
+  console.log("Checking packed " + packaged.name + "@" + packaged.version + " from " + artifact.filename + " (offline).");
+  return { bin: join(packageDir, packaged.bin.unbundle), version: packaged.version };
+}
+
+async function recoverPacked(tmp, cli, entry, har, extra = []) {
+  const output = join(tmp, "packed-recovery");
+  // cwd is not the checkout, and this branch never imports its run() helper.
+  runChecked(["node", cli.bin, entry, "--har", har, "--depth", "0", "--out", output,
+    "--workers", "0", "--retries", "0", "--timeout", "10000", "--quiet", ...extra], tmp, offline, "recover through the unpacked npm bin");
+  const directories = await readdir(output, { withFileTypes: true });
+  assert.equal(directories.length, 1, "packed CLI writes one recovered project");
+  assert.ok(directories[0].isDirectory(), "packed CLI output must be a directory");
+  const outDir = join(output, directories[0].name);
+  const manifest = await Bun.file(join(outDir, ".unbundle/manifest.json")).json();
+  assert.deepEqual(manifest.tool, { name: "unbundle", version: cli.version });
+  assert.equal(manifest.input, entry);
+  return { outDir, manifest };
+}
+
+async function packedModuleSmoke() {
+  const tmp = await mkdtemp(join(tmpdir(), "unbundle-packed-smoke-"));
+  try {
+    const cli = await stagePackedCli(tmp);
+    const entry = "http://127.0.0.1:1/";
+    const script = "/assets/index-ABCD1234.js";
+    const original = "PACKED_SOURCE_419";
+    const edited = "PACKED_EDIT_621";
+    const har = join(tmp, "fixture.har");
+    const capture = (url, mimeType, text) => ({
+      request: { method: "GET", url },
+      response: { status: 200, content: { mimeType, text } },
+    });
+    await Bun.write(har, JSON.stringify({ log: { entries: [
+      capture(entry, "text/html", '<!doctype html><html><body><main id="app"></main><script type="module" crossorigin src="' + script + '"></script></body></html>'),
+      capture(new URL(script, entry).href, "application/javascript", 'document.querySelector("#app").textContent = "' + original + '";'),
+    ] } }));
+    const { outDir, manifest } = await recoverPacked(tmp, cli, entry, har, ["--no-webcrack"]);
+    assert.equal(manifest.bundler.adapter, "vite");
+    assert.equal(manifest.summary.requests, 0);
+    assert.deepEqual(manifest.coverage.missingModules, []);
+    const localPath = manifest.modules.find((module) => new URL(module.chunkUrl).pathname === script)?.localPath;
+    assert.ok(localPath, "packed CLI recovered the authored entry module");
+    assert.ok((await read(outDir, "index.html")).includes('src="/' + localPath + '"'));
+    const sourcePath = await realpath(join(outDir, localPath));
+    assert.ok(sourcePath.startsWith(await realpath(outDir) + sep), "entry is inside packed recovery");
+    const source = await Bun.file(sourcePath).text();
+    assert.ok(source.includes(original));
+    const harness = 'const root = {}; globalThis.document = { querySelector: () => root }; await import('
+      + JSON.stringify(pathToFileURL(sourcePath).href) + '); console.log(root.textContent);';
+    const render = () => runChecked(["node", "--input-type=module", "-e", harness], outDir, offline,
+      "run only the authored recovered module in Node").trim();
+    assert.equal(render(), original);
+    await Bun.write(sourcePath, source.replace(original, edited));
+    assert.equal(render(), edited);
+    console.log("Packed HAR module smoke passed: offline recovery and edited module execution. Full React/Vite browser gate NOT RUN.");
+  } finally {
+    await rm(tmp, { recursive: true, force: true });
+  }
+}
+
+if (smoke) {
+  await packedModuleSmoke();
+  process.exit(0);
+}
+
 const root = await realpath(resolve(toolchain));
 const modules = join(root, "node_modules");
 const packages = createRequire(join(root, "package.json"));
@@ -20,11 +160,6 @@ for (const [name, version] of [["vite", "8.4.4"], ["react", "19.2.4"], ["react-d
 packages.resolve("@vitejs/plugin-react");
 const { chromium } = packages("playwright-core");
 const vite = join(dirname(packages.resolve("vite/package.json")), "bin/vite.js");
-const base = "/work/";
-const home = "ROUTE_HOME_724";
-const details = "ROUTE_DETAILS_385";
-const edited = "RECOVERED_EDIT_516";
-const offline = { ...process.env, npm_config_offline: "true" };
 
 async function linkModules(folder) {
   const destination = join(folder, "node_modules");
@@ -99,7 +234,9 @@ async function verify(browser, entry, lazyPath, heading = details) {
 const tmp = await mkdtemp(join(tmpdir(), "unbundle-react-route-"));
 let browser;
 let deployed;
+let removeSourceRuns;
 try {
+  const packagedCli = packed ? await stagePackedCli(tmp) : undefined;
   const original = join(tmp, "original");
   await mkdir(join(original, "src"), { recursive: true });
   for (const [file, contents] of Object.entries({
@@ -150,7 +287,14 @@ export default function Details() {
     });
   }
   await Bun.write(har, JSON.stringify({ log: { entries } }));
-  const { outDir, manifest } = await runOn(entry, { har, crawlDepth: 0 });
+  let recovery;
+  if (packagedCli) recovery = await recoverPacked(tmp, packagedCli, entry, har);
+  else {
+    const { runOn, removeRuns } = await import("./run.ts");
+    removeSourceRuns = removeRuns;
+    recovery = await runOn(entry, { har, crawlDepth: 0 });
+  }
+  const { outDir, manifest } = recovery;
   assert.equal(manifest.summary.requests, 0, "recovery cannot fetch from the running fixture");
   assert.deepEqual(deployed.requests, []);
   assert.equal(manifest.preview?.mode, "vite");
@@ -187,10 +331,10 @@ export default function Details() {
   } finally {
     production.stop();
   }
-  console.log("React route gate passed: offline recovery, lazy hooks and Back, source edit, unchanged snapshot, edited production build.");
+  console.log((packed ? "Packed CLI" : "Source") + " React route gate passed: offline recovery, lazy hooks and Back, source edit, unchanged snapshot, edited production build.");
 } finally {
   deployed?.stop();
   await browser?.close();
-  await removeRuns();
+  await removeSourceRuns?.();
   await rm(tmp, { recursive: true, force: true });
 }
